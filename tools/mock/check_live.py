@@ -162,6 +162,22 @@ def main() -> int:
             assert any("tool_calls" in c["choices"][0].get("delta", {}) for c in chunks if c["choices"])
             assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["completion_tokens"] > 0
 
+            # 4b. Exact WebUI smoke test: streaming chat with NO max_tokens (unlimited -> max_ctx - 8 - prompt) and NO stream_options
+            ui_sse = req_sse(f"{base}/v1/chat/completions", {
+                "model": "Qwen4-35B-A3B-Mock",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+                "reasoning_effort": "high",
+            })
+            assert ui_sse[-1] == "data: [DONE]", f"WebUI SSE missing DONE: {ui_sse}"
+            ui_chunks = [json.loads(l[6:]) for l in ui_sse if l.startswith("data: {")]
+            assert not any("error" in c for c in ui_chunks), f"WebUI SSE returned error: {ui_chunks}"
+            ui_content = "".join((c["choices"][0].get("delta") or {}).get("content") or "" for c in ui_chunks if c.get("choices"))
+            ui_reason = "".join((c["choices"][0].get("delta") or {}).get("reasoning_content") or "" for c in ui_chunks if c.get("choices"))
+            assert ui_content == "Hello from mock strata_capi!", f"unexpected WebUI content: {ui_content!r}"
+            assert ui_reason == "Mock thinking.", f"unexpected WebUI reasoning: {ui_reason!r}"
+            assert any((c.get("usage") or {}).get("completion_tokens", 0) > 0 for c in ui_chunks), "WebUI final chunk missing usage"
+
             # 5. In-process pkg/grammar constrained JSON schema (thinking ON -> free window cut on </think> -> masked JSON!)
             code, js_chat = req(f"{base}/v1/chat/completions", "POST", {
                 "model": "Qwen4-35B-A3B-Mock",

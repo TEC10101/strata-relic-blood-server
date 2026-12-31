@@ -255,6 +255,17 @@ STRATA_CAPI_EXPORT int32_t strata_engine_generate(
     eng->cancel_flag = 0;
     eng->last_prompt_len = req->prompt_len;
 
+    /* Match strata generate.cpp:27759 CTX_SLACK=8 check so unlimited max_tokens regressions are caught! */
+    const int64_t mock_max_ctx = 524288;
+    if (req->prompt_len < 0 || req->max_new < 0 || req->prompt_len > mock_max_ctx - 8 ||
+        (int64_t)req->max_new > mock_max_ctx - 8 - req->prompt_len) {
+        out_res->finish_code = STRATA_FINISH_ERROR;
+        snprintf(out_res->error_msg, sizeof(out_res->error_msg),
+                 "prompt (%lld tokens) + max_new (%d) exceeds the context (%lld)",
+                 (long long)req->prompt_len, req->max_new, (long long)mock_max_ctx);
+        return STRATA_ERR_INVALID_ARG;
+    }
+
     for (int32_t i = 0; i < req->n_biases; ++i) {
         if (req->biases[i].bias < -100.0f || req->biases[i].bias > 100.0f) {
             out_res->finish_code = STRATA_FINISH_ERROR;

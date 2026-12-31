@@ -69,3 +69,35 @@ test "grammar session allows compact and reordered JSON and blocks special token
         assert(((mask[256u64 >> 5u64] >> (256u64 & 31u64).to_u32()) & 1u32) == 1u32)
     }
 }
+
+test "fit_max_new_with_slack reserves CTX_SLACK=8 matching strata generate.cpp" {
+    // WebUI default (max_tokens=0 = unlimited) on 524288 context with 23-token prompt -> 524257 (23 + 524257 + 8 == 524288)
+    let m0 = fit_max_new_with_slack(23u64, 0u32, 524_288u64, true) catch {
+        _ => { assert(false); return }
+    }
+    assert(m0 == 524_257u64)
+
+    // Oversized explicit max_tokens gets shortened when fit_max_tokens=true
+    let m1 = fit_max_new_with_slack(23u64, 524_265u32, 524_288u64, true) catch {
+        _ => { assert(false); return }
+    }
+    assert(m1 == 524_257u64)
+
+    // Oversized explicit max_tokens fails with InvalidRequest when fit_max_tokens=false
+    let rejected = try {
+        let _ = fit_max_new_with_slack(23u64, 524_265u32, 524_288u64, false)?
+        false
+    } catch {
+        strata_blood.engine.EngineError { kind, .. } => kind is .InvalidRequest
+    }
+    assert(rejected)
+
+    // Prompt leaving zero usable room fails even when fit_max_tokens=true
+    let prompt_too_long = try {
+        let _ = fit_max_new_with_slack(524_280u64, 0u32, 524_288u64, true)?
+        false
+    } catch {
+        strata_blood.engine.EngineError { kind, .. } => kind is .InvalidRequest
+    }
+    assert(prompt_too_long)
+}

@@ -1070,6 +1070,39 @@ priv fn format_window_logprobs_json(
     out.to_str() ?? ""
 }
 
+pub const STRATA_CTX_SLACK: u64 = 8u64
+
+/// Computes effective `max_new` respecting Strata engine's `CTX_SLACK = 8` guard
+/// (`generate.cpp`: `n <= max_context - 8` and `max_new <= max_context - 8 - n`).
+pub fn fit_max_new_with_slack(
+    prompt_len: u64,
+    req_max_tokens: u32,
+    max_ctx: u64,
+    fit_max_tokens: bool,
+) -> u64 fails { strata_blood.engine.EngineError } {
+    let usable_ctx: u64 = if max_ctx > STRATA_CTX_SLACK { max_ctx - STRATA_CTX_SLACK } else { 0u64 }
+    if prompt_len >= usable_ctx {
+        fail strata_blood.engine.EngineError {
+            kind: .InvalidRequest,
+            message: "prompt ($prompt_len tokens) exceeds engine usable context ($usable_ctx; max_context=$max_ctx)",
+        }
+    }
+    let room: u64 = usable_ctx - prompt_len
+    let req_max: u64 = if req_max_tokens == 0u32 { room } else { req_max_tokens.to_u64() }
+    if req_max > room {
+        if fit_max_tokens {
+            room
+        } else {
+            fail strata_blood.engine.EngineError {
+                kind: .InvalidRequest,
+                message: "prompt ($prompt_len) + max_tokens ($req_max) exceeds usable context ($usable_ctx; max_context=$max_ctx)",
+            }
+        }
+    } else {
+        req_max
+    }
+}
+
 priv fn open_engine_instance(
     tab: StrataCapiTable,
     cfg: StrataRunConfig,
@@ -1526,25 +1559,11 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                 fail strata_blood.engine.EngineError { kind: .InvalidRequest, message: "empty prompt" }
             }
             let max_ctx: u64 = if s.eng_info.max_context > 0i64 { s.eng_info.max_context.to_u64() } else { 524_288u64 }
-            if prompt_ids.len() >= max_ctx {
-                fail strata_blood.engine.EngineError {
-                    kind: .InvalidRequest,
-                    message: "prompt (${prompt_ids.len()} tokens) exceeds engine max_context ($max_ctx)",
-                }
-            }
-
-            // Fit max_new to remaining context room
-            let room: u64 = max_ctx - prompt_ids.len()
-            let req_max: u64 = if req.sampling.max_tokens == 0u32 { room } else { req.sampling.max_tokens.to_u64() }
-            let eff_max: u64 = if req_max > room {
-                if s.cfg.fit_max_tokens { room } else {
-                    fail strata_blood.engine.EngineError {
-                        kind: .InvalidRequest,
-                        message: "prompt (${prompt_ids.len()}) + max_tokens ($req_max) exceeds max_context ($max_ctx)",
-                    }
-                }
+            let eff_max: u64 = fit_max_new_with_slack(prompt_ids.len(), req.sampling.max_tokens, max_ctx, s.cfg.fit_max_tokens)?
+            let eff_hold: i64 = if req.hold_tokens > 0i64 && req.hold_tokens.to_u64() > eff_max {
+                eff_max.to_i64()
             } else {
-                req_max
+                req.hold_tokens
             }
 
             // Compile optional in-process pkg/grammar session
@@ -1575,8 +1594,8 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
             creq.penalty_last_n = req.sampling.penalty_last_n
             creq.logprobs = req.top_logprobs
             creq.seed = req.sampling.seed
-            creq.hold_tokens = req.hold_tokens
-            creq.hold_token_id = if req.hold_tokens > 0i64 { s.tok_info.think_close_id } else { -1i32 }
+            creq.hold_tokens = eff_hold
+            creq.hold_token_id = if eff_hold > 0i64 { s.tok_info.think_close_id } else { -1i32 }
 
             let raw_biases: Vec<StrataLogitBiasRaw> = Vec.with_capacity<StrataLogitBiasRaw>(req.logit_biases.len())
             for b in req.logit_biases {
