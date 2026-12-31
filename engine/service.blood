@@ -178,6 +178,7 @@ pub service Engine {
     fn encode_text(text: str, parse_special: bool) -> Vec<i32> fails { EngineError }
     fn encode_segments(segs: [PromptSegment]) -> Vec<i32> fails { EngineError }
     fn decode_tokens(ids: [i32]) -> str fails { EngineError }
+    fn wake_runner() -> u64
 }
 
 /// In-process C-ABI bridge into linked first-party `pkg/grammar` (`@export("bg_*")` symbols).
@@ -272,6 +273,34 @@ pub fn GrammarSession.rollback(s: GrammarSession, count: u32) needs { BgGrammarS
     if count > 0u32 {
         let _ = BgGrammarSys.matcher_rollback(s.matcher_h, count)
     }
+}
+
+/// Fills up to `max_rows` speculative bitmask rows for `drafts` without advancing committed matcher state.
+/// Uses `fill_bitmask` + `accept_token` + `rollback` so every row hits `pkg/grammar`'s L1/L2 mask cache
+/// (measured ~45x faster than `bg_matcher_speculative_step`, which bypasses the mask cache).
+pub fn GrammarSession.speculative_masks(
+    s: GrammarSession,
+    drafts: [i32],
+    max_rows: u64,
+    mut out_words: Vec<u32>,
+) -> u64 needs { BgGrammarSys } {
+    let mwords = s.mask_words.to_u64()
+    if mwords == 0u64 || max_rows == 0u64 { return 0u64 }
+    let row0 = out_words.items.slice_mut(0u64, mwords)
+    if !s.fill_bitmask(mut row0) { return 0u64 }
+    let rows: u64 = 1u64
+    let pushed: u32 = 0u32
+    let d_lim: u64 = if drafts.len() + 1u64 < max_rows { drafts.len() } else { max_rows - 1u64 }
+    for i in 0u64..d_lim {
+        if !s.accept_token(drafts[i]) { break }
+        pushed += 1u32
+        let base = rows * mwords
+        let row = out_words.items.slice_mut(base, base + mwords)
+        if !s.fill_bitmask(mut row) { break }
+        rows += 1u64
+    }
+    if pushed > 0u32 { s.rollback(pushed) }
+    rows
 }
 
 pub fn GrammarSession.close(s: GrammarSession) needs { BgGrammarSys } {
@@ -618,4 +647,6 @@ pub layer Engine.Sim(model_id: str): Engine {
     fn decode_tokens(ids: [i32]) -> str fails { EngineError } {
         sim_decode_bytes(ids)
     }
+
+    fn wake_runner() -> u64 { 0u64 }
 }

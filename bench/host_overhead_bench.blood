@@ -5,6 +5,7 @@ namespace strata_blood.bench
 pub fn run_loopback_sse_abba(rounds: u64, tokens_per_req: u64) needs {
     std.sys.Stdio,
     strata_blood.ffi.StrataDlSys,
+    strata_blood.engine.BgGrammarSys,
 } fails { std.sys.IoError } {
     let schedule = std.perf.stats.build_abba_schedule(2u64, rounds)
     let openai_samples: Vec<u64> = Vec.with_capacity<u64>(rounds * 2u64)
@@ -38,7 +39,7 @@ pub fn run_loopback_sse_abba(rounds: u64, tokens_per_req: u64) needs {
                     match ch {
                         .Reasoning => strata_blood.server.write_openai_chat_sse_delta_prefixed(mut sse_buf, pview, false, b"", sl, b"")
                         .Content => strata_blood.server.write_openai_chat_sse_delta_prefixed(mut sse_buf, pview, false, sl, b"", b"")
-                        .ToolCallJson => ()
+                        .ToolCallJson | .ToolStart | .ToolArgsDelta | .ToolEnd => ()
                     }
                 }
             } else {
@@ -46,7 +47,7 @@ pub fn run_loopback_sse_abba(rounds: u64, tokens_per_req: u64) needs {
                     match ch {
                         .Reasoning => strata_blood.server.write_anthropic_sse_delta(mut sse_buf, 0u64, b"thinking_delta", b"thinking", sl)
                         .Content => strata_blood.server.write_anthropic_sse_delta(mut sse_buf, 1u64, b"text_delta", b"text", sl)
-                        .ToolCallJson => ()
+                        .ToolCallJson | .ToolStart | .ToolArgsDelta | .ToolEnd => ()
                     }
                 }
             }
@@ -70,7 +71,42 @@ pub fn run_loopback_sse_abba(rounds: u64, tokens_per_req: u64) needs {
         .Some(s) => s.median
         .None => 0.0
     }
-    std.sys.Stdio.write_out("[bench-loopback] abba_rounds=$rounds tokens_per_req=$tokens_per_req openai_sse_ns_per_tok=$oa_med anthropic_sse_ns_per_tok=$an_med steady_heap_allocs=$allocs_delta rss_kib=$rss_kib\n")?
+    let gram_ns = bench_grammar_speculative_ns(200u64)
+    std.sys.Stdio.write_out("[bench-loopback] abba_rounds=$rounds tokens_per_req=$tokens_per_req openai_sse_ns_per_tok=$oa_med anthropic_sse_ns_per_tok=$an_med grammar_8draft_ns=$gram_ns steady_heap_allocs=$allocs_delta rss_kib=$rss_kib\n")?
+}
+
+priv fn bench_grammar_speculative_ns(iters: u64) -> u64 needs { strata_blood.engine.BgGrammarSys } {
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(258u64)
+    let data = std.bytes.Bytes.with_capacity(280u64)
+    offsets.push(0u32)
+    for ch in 0u64..256u64 {
+        data.push_byte(ch.to_u8())
+        offsets.push(data.len().to_u32())
+    }
+    data.push_str("<|im_end|>")
+    offsets.push(data.len().to_u32())
+    let stops: [u32; 1] = [256u32]
+    let specials: [u32; 0] = []
+    let vh = strata_blood.engine.BgGrammarSys.vocab_new_ex(offsets, data, stops, specials, 257u32, 0u32, 0u32)
+    if vh == 0u64 { return 0u64 }
+    defer strata_blood.engine.free_grammar_vocab(vh)
+    let schema = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"engine\":{\"type\":\"string\"}},\"required\":[\"ok\",\"engine\"]}"
+    let .Some(gs) = strata_blood.engine.GrammarSession.compile(vh, .JsonSchema { schema_json: schema }) else {
+        return 0u64
+    }
+    defer gs.close()
+    let mw = gs.mask_words.to_u64()
+    let masks = Vec.filled<u32>(9u64 * mw, 0u32)
+    let drafts: [i32; 8] = [123i32, 34i32, 111i32, 107i32, 34i32, 58i32, 116i32, 114i32] // {"ok":tr
+    for _ in 0u64..16u64 {
+        let _ = gs.speculative_masks(drafts, 9u64, mut masks)
+    }
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        let _ = gs.speculative_masks(drafts, 9u64, mut masks)
+    }
+    let dt = std.perf.now_ns() - t0
+    if iters > 0u64 { dt / iters } else { dt }
 }
 
 pub fn bench_openai_sse_frame_prefixed(mut b: std.perf.Bencher) -> u64 {
@@ -123,6 +159,134 @@ pub fn bench_stop_matcher_active(mut b: std.perf.Bencher) -> u64 {
         let _ = sm.push(b"Hello world, streaming token delta.") { sl =>
             total = total.wrapping_add(sl.len())
         }
+    }
+    total
+}
+
+priv fn build_agentic_chat_payload(n_turns: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n_turns * 900u64 + 2048u64)
+    out.push_str("{\"model\":\"Qwen4-35B-A3B-GSQ-RCO-Q4_K_S\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"temperature\":0.6,\"top_p\":0.95,\"top_k\":20,\"reasoning_effort\":\"high\",\"max_tokens\":4096,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read lines from a source file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start\":{\"type\":\"integer\"},\"end\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace text in a source file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"replacement\":{\"type\":\"string\"}},\"required\":[\"path\",\"target\",\"replacement\"]}}}],\"messages\":[{\"role\":\"system\",\"content\":\"You are a systems engineer optimizing Blood and CUDA inference engines.\"}")
+    for i in 0u64..n_turns {
+        out.push_str(",{\"role\":\"user\",\"content\":\"Turn ")
+        out.push_u64(i)
+        out.push_str(": Inspect the speculative verification loop, KV resident cache partitioning, PCIe expert prefetching, and HTTP SSE frame serialization buffers across the hot path and report every allocation or syscall that adds latency to TTFT or decode.\"}")
+        out.push_str(",{\"role\":\"assistant\",\"reasoning_content\":\"Checking hot paths for turn ")
+        out.push_u64(i)
+        out.push_str(" across strata_capi.blood and http_server.blood.\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_")
+        out.push_u64(i)
+        out.push_str("\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"server/http_server.blood\\\",\\\"start\\\":1,\\\"end\\\":200}\"}}]}")
+        out.push_str(",{\"role\":\"tool\",\"tool_call_id\":\"call_")
+        out.push_u64(i)
+        out.push_str("\",\"content\":\"// file excerpt for turn ")
+        out.push_u64(i)
+        out.push_str(": pub fn handle_exchange_pull(rt: ServerRuntime, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { ... }\"}")
+    }
+    out.push_str(",{\"role\":\"user\",\"content\":\"Summarize the top 3 bottlenecks.\"}]}")
+    out
+}
+
+pub fn bench_parse_openai_chat_32k(mut b: std.perf.Bencher) -> u64 {
+    let payload = build_agentic_chat_payload(40u64)
+    let view = payload.view_of()
+    let sh = strata_blood.server.SharedSettings {}
+    let total: u64 = 0u64
+    while b.step() {
+        let parsed = strata_blood.server.parse_openai_chat(
+            view,
+            "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
+            .Qwen4,
+            248_320u64,
+            sh,
+        ) catch { strata_blood.server.ApiError { .. } => continue }
+        total = total.wrapping_add(parsed.gen.prompt.len())
+    }
+    total
+}
+
+pub fn bench_parse_openai_chat_128k(mut b: std.perf.Bencher) -> u64 {
+    let payload = build_agentic_chat_payload(160u64)
+    let view = payload.view_of()
+    let sh = strata_blood.server.SharedSettings {}
+    let total: u64 = 0u64
+    while b.step() {
+        let parsed = strata_blood.server.parse_openai_chat(
+            view,
+            "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
+            .Qwen4,
+            248_320u64,
+            sh,
+        ) catch { strata_blood.server.ApiError { .. } => continue }
+        total = total.wrapping_add(parsed.gen.prompt.len())
+    }
+    total
+}
+
+pub fn bench_template_qwen4_32k(mut b: std.perf.Bencher) -> u64 {
+    let msgs: Vec<strata_blood.chat.ChatMessage> = Vec.with_capacity<strata_blood.chat.ChatMessage>(122u64)
+    msgs.push(strata_blood.chat.ChatMessage {
+        role: "system",
+        content: "You are a systems engineer optimizing Blood and CUDA inference engines.",
+    })
+    for i in 0u64..40u64 {
+        msgs.push(strata_blood.chat.ChatMessage {
+            role: "user",
+            content: "Turn $i: Inspect the speculative verification loop, KV resident cache partitioning, PCIe expert prefetching, and HTTP SSE frame serialization buffers across the hot path.",
+        })
+        msgs.push(strata_blood.chat.ChatMessage {
+            role: "assistant",
+            content: "",
+            reasoning: "Checking hot paths for turn $i across strata_capi.blood and http_server.blood.",
+            tool_calls: [strata_blood.chat.HistoryToolCall {
+                id: "call_$i",
+                name: "read_file",
+                arguments_json: "{\"path\":\"server/http_server.blood\",\"start\":1,\"end\":200}",
+            }],
+        })
+        msgs.push(strata_blood.chat.ChatMessage {
+            role: "tool",
+            tool_call_id: "call_$i",
+            content: "// file excerpt for turn $i: handle_exchange_pull hot path",
+        })
+    }
+    msgs.push(strata_blood.chat.ChatMessage { role: "user", content: "Summarize the top 3 bottlenecks." })
+    let out = std.bytes.Bytes.with_capacity(40_000u64)
+    let total: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let segs = strata_blood.chat.format_chat_segments(
+            msgs,
+            strata_blood.chat.TemplateOptions {
+                format: .Qwen4,
+                enable_thinking: .Some(true),
+                reasoning_effort: "high",
+                add_generation_prompt: true,
+                tools: [strata_blood.chat.ToolDef {
+                    name: "read_file",
+                    description: "Read lines from a source file",
+                    parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+                }],
+            },
+            mut out,
+        )
+        total = total.wrapping_add(out.len()).wrapping_add(segs.len())
+    }
+    total
+}
+
+pub fn bench_parser_xml_tool_call(mut b: std.perf.Bencher) -> u64 {
+    let popts = strata_blood.chat.ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: true }
+    let p = strata_blood.chat.StreamOutputParser.new(popts)
+    let c0: [u8] = strata_blood.engine.CTRL_MARK_CALL_OPEN
+    let c1: [u8] = b"\n<function=edit_file>\n<parameter=path>\nserver/http_server.blood\n</parameter>\n"
+    let c2: [u8] = b"<parameter=content>\nfn fast_path() -> u64 { 42u64 }\n</parameter>\n</function>\n"
+    let c3: [u8] = strata_blood.engine.CTRL_MARK_CALL_CLOSE
+    let total: u64 = 0u64
+    while b.step() {
+        p.reset(popts)
+        p.feed(c0) { _, sl => total = total.wrapping_add(sl.len()) }
+        p.feed(c1) { _, sl => total = total.wrapping_add(sl.len()) }
+        p.feed(c2) { _, sl => total = total.wrapping_add(sl.len()) }
+        p.feed(c3) { _, sl => total = total.wrapping_add(sl.len()) }
     }
     total
 }

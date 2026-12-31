@@ -118,52 +118,67 @@ pub fn push_seg(mut segs: Vec<strata_blood.engine.PromptSegment>, text: str, all
     segs.push(strata_blood.engine.PromptSegment { text: text.clone(), allow_special })
 }
 
-priv fn push_json_py_spaced(mut out: std.bytes.Bytes, c: std.json.Cursor) fails { std.json.Bad } {
-    match c.kind()? {
-        .Null => out.push_str("null")
-        .Bool => out.push_str(if c.as_bool()? { "true" } else { "false" })
-        .Number => out.push_bytes(c.raw()?)
-        .Str => std.json.push_str(mut out, c.as_str()?)
+priv fn push_seg_owned(mut segs: Vec<strata_blood.engine.PromptSegment>, move text: str, allow_special: bool) {
+    if text.is_empty() { return }
+    segs.push(strata_blood.engine.PromptSegment { text: move text, allow_special })
+}
+
+priv fn push_json_py_spaced_pull(mut out: std.bytes.Bytes, mut p: std.json.Pull, mut kbuf: std.bytes.Bytes) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            out.push_str("null")
+        }
+        .Bool => out.push_str(if p.read_bool()? { "true" } else { "false" })
+        .Number => out.push_bytes(p.read_raw()?)
+        .Str => std.json.push_str(mut out, p.read_str()?)
         .Array => {
+            p.enter_array()?
             out.push_byte('[')
-            let cur = c
             let first = true
             loop {
-                let .Some(el) = cur.next_elem()? else { break }
+                let .Some(_) = p.next_elem_kind()? else { break }
                 if !first { out.push_str(", ") }
                 first = false
-                push_json_py_spaced(mut out, el)?
+                push_json_py_spaced_pull(mut out, mut p, mut kbuf)?
             }
             out.push_byte(']')
         }
         .Object => {
+            p.enter_object()?
             out.push_byte('{')
-            let cur = c
             let first = true
             loop {
-                let .Some(f) = cur.next_field()? else { break }
+                let .Some(k) = p.next_field_key_bytes(mut kbuf)? else { break }
                 if !first { out.push_str(", ") }
                 first = false
-                std.json.push_str(mut out, f.key_str()?)
+                std.json.push_str_bytes(mut out, k)
                 out.push_str(": ")
-                push_json_py_spaced(mut out, f.value)?
+                push_json_py_spaced_pull(mut out, mut p, mut kbuf)?
             }
             out.push_byte('}')
         }
     }
 }
 
-priv fn format_json_py_spaced(raw_json: str) -> str {
-    if raw_json.is_empty() { return "{}" }
-    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 32u64)
+priv fn push_json_py_spaced_raw(mut out: std.bytes.Bytes, raw_json: str) {
+    if raw_json.is_empty() {
+        out.push_str("{}")
+        return
+    }
+    let start_len = out.len()
+    let kbuf = std.bytes.Bytes.with_capacity(64u64)
     let ok = try {
-        let cur = std.json.Cursor.new(raw_json)
-        push_json_py_spaced(mut out, cur)?
+        let p = std.json.Pull.new(raw_json)
+        push_json_py_spaced_pull(mut out, mut p, mut kbuf)?
         true
     } catch {
         std.json.Bad { .. } => false
     }
-    if ok { out.to_str() ?? raw_json.clone() } else { raw_json.clone() }
+    if !ok {
+        out.truncate(start_len)
+        out.push_str(raw_json)
+    }
 }
 
 priv fn push_qwen4_tools_block_segs(tools: [ToolDef], mut segs: Vec<strata_blood.engine.PromptSegment>) {
@@ -174,19 +189,15 @@ priv fn push_qwen4_tools_block_segs(tools: [ToolDef], mut segs: Vec<strata_blood
         true,
     )
     for t in tools {
-        let tb = std.bytes.Bytes.with_capacity(256u64)
+        let tb = std.bytes.Bytes.with_capacity(256u64 + t.parameters_json.len())
         tb.push_str("{\"type\": \"function\", \"function\": {\"name\": ")
         std.json.push_str(mut tb, t.name)
         tb.push_str(", \"description\": ")
         std.json.push_str(mut tb, t.description)
         tb.push_str(", \"parameters\": ")
-        if t.parameters_json.is_empty() {
-            tb.push_str("{}")
-        } else {
-            tb.push_str(format_json_py_spaced(t.parameters_json))
-        }
+        push_json_py_spaced_raw(mut tb, t.parameters_json)
         tb.push_str("}}")
-        push_seg(mut segs, tb.to_str() ?? "{}", false)
+        push_seg_owned(mut segs, tb.to_str() ?? "{}", false)
         push_seg(mut segs, "\n", true)
     }
     push_seg(mut segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", true)
@@ -205,20 +216,19 @@ priv fn push_qwen4_history_tool_call(tc: HistoryToolCall, mut segs: Vec<strata_b
     body.push_str(tc.name)
     body.push_str(">\n")
 
+    let kbuf = std.bytes.Bytes.with_capacity(64u64)
     let parsed_ok = try {
-        let cur = std.json.Cursor.new(tc.arguments_json)
-        if cur.kind()? is .Object {
-            let oc = cur
+        let p = std.json.Pull.new(tc.arguments_json)
+        if p.peek_kind()? is .Object {
+            p.enter_object()?
             loop {
-                let .Some(f) = oc.next_field()? else { break }
-                let k = f.key_str()?
-                let vc = f.value
+                let .Some(k) = p.next_field_key_bytes(mut kbuf)? else { break }
                 body.push_str("<parameter=")
-                body.push_str(k)
+                body.push_bytes(k)
                 body.push_str(">\n")
-                match vc.kind()? {
-                    .Str => body.push_str(vc.as_str()?)
-                    _ => push_json_py_spaced(mut body, vc)?
+                match p.peek_kind()? {
+                    .Str => body.push_str(p.read_str()?)
+                    _ => push_json_py_spaced_pull(mut body, mut p, mut kbuf)?
                 }
                 body.push_str("\n</parameter>\n")
             }
@@ -233,8 +243,21 @@ priv fn push_qwen4_history_tool_call(tc: HistoryToolCall, mut segs: Vec<strata_b
     body.push_str("</function>\n")
 
     push_seg(mut segs, "<tool_call>\n", true)
-    push_seg(mut segs, body.to_str() ?? "", false)
+    push_seg_owned(mut segs, body.to_str() ?? "", false)
     push_seg(mut segs, "</tool_call>", true)
+}
+
+priv fn has_consecutive_tool_msgs(messages: [ChatMessage]) -> bool {
+    let prev_tool = false
+    for m in messages {
+        if m.role == "tool" {
+            if prev_tool { return true }
+            prev_tool = true
+        } else {
+            prev_tool = false
+        }
+    }
+    false
 }
 
 /// Reorders consecutive `tool` message runs to match the preceding `assistant.tool_calls`
@@ -324,16 +347,91 @@ pub fn compute_reordered_indices(messages: [ChatMessage]) -> Vec<u64> {
 }
 
 /// Renders Qwen4 chat segments 1:1 with `models/qwen4-q4ks/pack/tokenizer/chat_template.jinja`.
-priv fn format_qwen4_segments(
-    messages: [ChatMessage],
-    opts: TemplateOptions,
+priv fn push_qwen4_msg_borrowed(
+    m: ChatMessage,
+    keep_r: bool,
     mut segs: Vec<strata_blood.engine.PromptSegment>,
 ) {
-    let effort = qwen4_effective_effort(opts.enable_thinking, opts.reasoning_effort)
+    if m.role == "system" || m.role == "developer" {
+        push_seg(mut segs, "<|im_start|>system\n", true)
+        push_seg(mut segs, m.content, false)
+        push_seg(mut segs, "<|im_end|>\n", true)
+    } else if m.role == "user" {
+        push_seg(mut segs, "<|im_start|>user\n", true)
+        push_seg(mut segs, m.content, false)
+        push_seg(mut segs, "<|im_end|>\n", true)
+    } else if m.role == "tool" {
+        push_seg(mut segs, "<|im_start|>tool\n", true)
+        push_seg(mut segs, m.content, false)
+        push_seg(mut segs, "\n<|im_end|>\n", true)
+    } else if m.role == "assistant" {
+        push_seg(mut segs, "<|im_start|>assistant\n<think>", true)
+        if keep_r && !m.reasoning.is_empty() {
+            let r_trimmed = m.reasoning.trim()
+            if !r_trimmed.is_empty() {
+                push_seg_owned(mut segs, move r_trimmed, false)
+            }
+        }
+        push_seg(mut segs, "</think>", true)
+        if !m.content.is_empty() {
+            let c_trimmed = m.content.trim()
+            if !c_trimmed.is_empty() {
+                push_seg_owned(mut segs, move c_trimmed, false)
+            }
+        }
+        for tc in m.tool_calls {
+            push_qwen4_history_tool_call(tc, mut segs)
+        }
+        push_seg(mut segs, "<|im_end|>\n", true)
+    }
+}
 
-    // System turn 0: Reasoning effort instruction + optional # Tools block
+priv fn push_qwen4_msg_owned(
+    move m: ChatMessage,
+    keep_r: bool,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
+    if m.role == "system" || m.role == "developer" {
+        push_seg(mut segs, "<|im_start|>system\n", true)
+        push_seg_owned(mut segs, move m.content, false)
+        push_seg(mut segs, "<|im_end|>\n", true)
+    } else if m.role == "user" {
+        push_seg(mut segs, "<|im_start|>user\n", true)
+        push_seg_owned(mut segs, move m.content, false)
+        push_seg(mut segs, "<|im_end|>\n", true)
+    } else if m.role == "tool" {
+        push_seg(mut segs, "<|im_start|>tool\n", true)
+        push_seg_owned(mut segs, move m.content, false)
+        push_seg(mut segs, "\n<|im_end|>\n", true)
+    } else if m.role == "assistant" {
+        push_seg(mut segs, "<|im_start|>assistant\n<think>", true)
+        if keep_r && !m.reasoning.is_empty() {
+            let r_trimmed = m.reasoning.trim()
+            if !r_trimmed.is_empty() {
+                push_seg_owned(mut segs, move r_trimmed, false)
+            }
+        }
+        push_seg(mut segs, "</think>", true)
+        if !m.content.is_empty() {
+            let c_trimmed = m.content.trim()
+            if !c_trimmed.is_empty() {
+                push_seg_owned(mut segs, move c_trimmed, false)
+            }
+        }
+        for tc in m.tool_calls {
+            push_qwen4_history_tool_call(tc, mut segs)
+        }
+        push_seg(mut segs, "<|im_end|>\n", true)
+    }
+}
+
+priv fn push_qwen4_header_and_tail(
+    opts: TemplateOptions,
+    effort: str,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
     push_seg(mut segs, "<|im_start|>system\n", true)
-    push_seg(mut segs, "Reasoning effort is set to $effort.", false)
+    push_seg_owned(mut segs, "Reasoning effort is set to $effort.", false)
     if opts.tools.len() > 0u64 {
         push_seg(mut segs, "\n\n", true)
         push_qwen4_tools_block_segs(opts.tools, mut segs)
@@ -345,52 +443,13 @@ priv fn format_qwen4_segments(
         push_seg(mut segs, opts.response_format_schema, false)
     }
     push_seg(mut segs, "<|im_end|>\n", true)
+}
 
-    let order = compute_reordered_indices(messages)
-    // When `preserve_thinking == false`, reasoning survives only on and after the last user turn.
-    let last_user_pos: i64 = -1i64
-    if !opts.preserve_thinking {
-        for oi in 0u64..order.len() {
-            if messages[order[oi]].role == "user" {
-                last_user_pos = oi.to_i64()
-            }
-        }
-    }
-
-    for oi in 0u64..order.len() {
-        let m = messages[order[oi]]
-        let role: str = if m.role == "developer" { "system" } else { m.role.clone() }
-        if role == "system" {
-            push_seg(mut segs, "<|im_start|>system\n", true)
-            push_seg(mut segs, m.content, false)
-            push_seg(mut segs, "<|im_end|>\n", true)
-        } else if role == "user" {
-            push_seg(mut segs, "<|im_start|>user\n", true)
-            push_seg(mut segs, m.content, false)
-            push_seg(mut segs, "<|im_end|>\n", true)
-        } else if role == "tool" {
-            push_seg(mut segs, "<|im_start|>tool\n", true)
-            push_seg(mut segs, m.content, false)
-            push_seg(mut segs, "\n<|im_end|>\n", true)
-        } else if role == "assistant" {
-            push_seg(mut segs, "<|im_start|>assistant\n<think>", true)
-            let keep_r = opts.preserve_thinking || oi.to_i64() >= last_user_pos
-            let r_trimmed = if keep_r { m.reasoning.trim() } else { "" }
-            if !r_trimmed.is_empty() {
-                push_seg(mut segs, r_trimmed, false)
-            }
-            push_seg(mut segs, "</think>", true)
-            let c_trimmed = m.content.trim()
-            if !c_trimmed.is_empty() {
-                push_seg(mut segs, c_trimmed, false)
-            }
-            for tc in m.tool_calls {
-                push_qwen4_history_tool_call(tc, mut segs)
-            }
-            push_seg(mut segs, "<|im_end|>\n", true)
-        }
-    }
-
+priv fn push_qwen4_gen_prompt(
+    opts: TemplateOptions,
+    effort: str,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
     if opts.add_generation_prompt {
         if effort == "off" {
             push_seg(mut segs, "<|im_start|>assistant\n<think></think>", true)
@@ -401,6 +460,72 @@ priv fn format_qwen4_segments(
             push_seg(mut segs, "<|im_start|>assistant\n<think>", true)
         }
     }
+}
+
+priv fn format_qwen4_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
+    let effort = qwen4_effective_effort(opts.enable_thinking, opts.reasoning_effort)
+    push_qwen4_header_and_tail(opts, effort, mut segs)
+
+    if !has_consecutive_tool_msgs(messages) {
+        let last_user_pos: i64 = -1i64
+        if !opts.preserve_thinking {
+            for i in 0u64..messages.len() {
+                if messages[i].role == "user" { last_user_pos = i.to_i64() }
+            }
+        }
+        for i in 0u64..messages.len() {
+            let keep_r = opts.preserve_thinking || i.to_i64() >= last_user_pos
+            push_qwen4_msg_borrowed(messages[i], keep_r, mut segs)
+        }
+    } else {
+        let order = compute_reordered_indices(messages)
+        let last_user_pos: i64 = -1i64
+        if !opts.preserve_thinking {
+            for oi in 0u64..order.len() {
+                if messages[order[oi]].role == "user" {
+                    last_user_pos = oi.to_i64()
+                }
+            }
+        }
+        for oi in 0u64..order.len() {
+            let keep_r = opts.preserve_thinking || oi.to_i64() >= last_user_pos
+            push_qwen4_msg_borrowed(messages[order[oi]], keep_r, mut segs)
+        }
+    }
+
+    push_qwen4_gen_prompt(opts, effort, mut segs)
+}
+
+priv fn format_qwen4_segments_owned(
+    move messages: Vec<ChatMessage>,
+    opts: TemplateOptions,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
+    if has_consecutive_tool_msgs(messages) {
+        format_qwen4_segments(messages, opts, mut segs)
+        return
+    }
+    let effort = qwen4_effective_effort(opts.enable_thinking, opts.reasoning_effort)
+    push_qwen4_header_and_tail(opts, effort, mut segs)
+
+    let last_user_pos: i64 = -1i64
+    if !opts.preserve_thinking {
+        for i in 0u64..messages.len() {
+            if messages[i].role == "user" { last_user_pos = i.to_i64() }
+        }
+    }
+    let idx: u64 = 0u64
+    for m in move messages {
+        let keep_r = opts.preserve_thinking || idx.to_i64() >= last_user_pos
+        push_qwen4_msg_owned(move m, keep_r, mut segs)
+        idx += 1u64
+    }
+
+    push_qwen4_gen_prompt(opts, effort, mut segs)
 }
 
 /// Renders Qwen3.5 / ChatML chat segments.
@@ -499,6 +624,24 @@ pub fn format_chat_segments(
     let segs: Vec<strata_blood.engine.PromptSegment> = Vec.with_capacity<strata_blood.engine.PromptSegment>(messages.len() * 4u64 + 8u64)
     match opts.format {
         .Qwen4 => format_qwen4_segments(messages, opts, mut segs)
+        .Qwen35 | .ChatMl => format_chatml_segments(messages, opts, mut segs)
+    }
+    for s in segs {
+        out_flat.push_str(s.text)
+    }
+    segs
+}
+
+/// Zero-clone variant that moves `ChatMessage.content` directly into `PromptSegment`s when
+/// no consecutive tool reordering is required.
+pub fn format_chat_segments_owned(
+    move messages: Vec<ChatMessage>,
+    opts: TemplateOptions,
+    mut out_flat: std.bytes.Bytes,
+) -> Vec<strata_blood.engine.PromptSegment> {
+    let segs: Vec<strata_blood.engine.PromptSegment> = Vec.with_capacity<strata_blood.engine.PromptSegment>(messages.len() * 4u64 + 8u64)
+    match opts.format {
+        .Qwen4 => format_qwen4_segments_owned(move messages, opts, mut segs)
         .Qwen35 | .ChatMl => format_chatml_segments(messages, opts, mut segs)
     }
     for s in segs {

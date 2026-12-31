@@ -70,13 +70,16 @@ test "stream output parser by_id splits control marks and preserves literal tags
             .Reasoning => rea.push_bytes(sl)
             .Content => txt.push_bytes(sl)
             .ToolCallJson => tools_out.push(std.text.from_utf8_lossy(sl))
+            .ToolStart | .ToolArgsDelta | .ToolEnd => ()
         }
     }
-    p.finish { ch, sl =>
+    let empty_tools: [ToolDef; 0] = []
+    p.finish_with_tools(empty_tools) { ch, sl =>
         match ch {
             .Reasoning => rea.push_bytes(sl)
             .Content => txt.push_bytes(sl)
             .ToolCallJson => tools_out.push(std.text.from_utf8_lossy(sl))
+            .ToolStart | .ToolArgsDelta | .ToolEnd => ()
         }
     }
     assert((rea.to_str() ?? "") == "Lit </think> inside thought")
@@ -121,4 +124,97 @@ test "steady-state by_id output parser and stop matcher do zero heap allocations
         zero_alloc_parser_and_stop_step(mut p, mut sm, b"fast streaming delta ", mut sink)
     }
     assert(sink.len() == 21u64)
+}
+
+test "incremental XML tool call streaming emits start immediately and matches full JSON parity" {
+    let tools: Vec<ToolDef> = [
+        ToolDef {
+            name: "edit_file",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"dry_run\":{\"type\":\"boolean\"}}}",
+        },
+        ToolDef {
+            name: "read",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+        },
+    ]
+    let p = StreamOutputParser.new(ParserOpts {
+        start_in_reasoning: false,
+        parse_tools: true,
+        by_id: true,
+        stream_tools: true,
+    })
+
+    let names: Vec<str> = []
+    let args_chunks: Vec<str> = []
+    let full_args = std.bytes.Bytes.with_capacity(256u64)
+    let ends: u64 = 0u64
+
+    // Feed opener + function name BEFORE any parameter or closer arrives!
+    let c0 = std.bytes.Bytes.with_capacity(64u64)
+    c0.push_bytes(strata_blood.engine.CTRL_MARK_CALL_OPEN)
+    c0.push_str("\n<function=edit_file>\n")
+    p.feed_with_tools(c0.view_of(), tools) { ch, sl =>
+        match ch {
+            .ToolStart => names.push(std.text.from_utf8_lossy(sl))
+            .ToolArgsDelta => {
+                let s = std.text.from_utf8_lossy(sl)
+                args_chunks.push(s)
+                full_args.push_bytes(sl)
+            }
+            .ToolEnd => ends += 1u64
+            _ => ()
+        }
+    }
+    // Tool name and opening '{' MUST already have streamed with zero buffering!
+    assert(names.len() == 1u64)
+    assert(names[0u64] == "edit_file")
+    assert(args_chunks.len() == 1u64)
+    assert(args_chunks[0u64] == "{")
+    assert(ends == 0u64)
+
+    // Stream string parameters byte-by-byte (including multi-byte UTF-8 '€', quotes, newlines, and non-string int/bool)
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("<parameter=path>\nsrc/main.blood\n</parameter>\n")
+    body.push_str("<parameter=content>\nline1 \"q\"\ncost: €5\n</parameter>\n")
+    body.push_str("<parameter=line>\n42\n</parameter>\n")
+    body.push_str("<parameter=dry_run>\ntrue\n</parameter>\n</function>\n")
+    body.push_bytes(strata_blood.engine.CTRL_MARK_CALL_CLOSE)
+    let bv = body.view_of()
+    for i in 0u64..bv.len() {
+        p.feed_with_tools(bv[i..(i + 1u64)], tools) { ch, sl =>
+            match ch {
+                .ToolStart => names.push(std.text.from_utf8_lossy(sl))
+                .ToolArgsDelta => {
+                    args_chunks.push(std.text.from_utf8_lossy(sl))
+                    full_args.push_bytes(sl)
+                }
+                .ToolEnd => ends += 1u64
+                _ => ()
+            }
+        }
+    }
+    assert(ends == 1u64)
+    assert(args_chunks.len() > 10u64)
+    let got = full_args.to_str() ?? ""
+    assert(got == "{\"path\":\"src/main.blood\",\"content\":\"line1 \\\"q\\\"\\ncost: €5\",\"line\":42,\"dry_run\":true}")
+
+    // Raw JSON tool call inside <tool_call> still falls back cleanly to ToolCallJson
+    let raw_tcs: Vec<str> = []
+    let jb = std.bytes.Bytes.with_capacity(128u64)
+    jb.push_bytes(strata_blood.engine.CTRL_MARK_CALL_OPEN)
+    jb.push_str("{\"name\":\"read\",\"arguments\":{\"path\":\"a.txt\"}}")
+    jb.push_bytes(strata_blood.engine.CTRL_MARK_CALL_CLOSE)
+    p.feed_with_tools(jb.view_of(), tools) { ch, sl =>
+        match ch {
+            .ToolCallJson => raw_tcs.push(std.text.from_utf8_lossy(sl))
+            _ => ()
+        }
+    }
+    assert(raw_tcs.len() == 1u64)
+    let parsed_fb = parse_tool_call(raw_tcs[0u64], tools)
+    assert(parsed_fb is .Some(_))
+    if parsed_fb is .Some(tc) {
+        assert(tc.name == "read")
+        assert(tc.arguments_json == "{\"path\":\"a.txt\"}")
+    }
 }

@@ -491,7 +491,7 @@ static uint64_t ft_to_u64(FILETIME ft) {
 }
 #endif
 
-int32_t strata_dl_hw_sample(StrataHwSample *out) {
+static int32_t hw_collect_sample(StrataHwSample *out, int include_pcie_tput) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
 #ifdef _WIN32
@@ -576,11 +576,88 @@ int32_t strata_dl_hw_sample(StrataHwSample *out) {
         if (g_hw.get_pcie_gen_max && g_hw.get_pcie_gen_max(g_hw.dev, &v) == 0) out->pcie_gen_max = (uint32_t)v;
         if (g_hw.get_pcie_width && g_hw.get_pcie_width(g_hw.dev, &v) == 0) out->pcie_width = (uint32_t)v;
         if (g_hw.get_pcie_width_max && g_hw.get_pcie_width_max(g_hw.dev, &v) == 0) out->pcie_width_max = (uint32_t)v;
-        if (g_hw.get_pcie_tput && g_hw.get_pcie_tput(g_hw.dev, 1u, &v) == 0) out->pcie_rx_kb = (uint32_t)v;
-        if (g_hw.get_pcie_tput && g_hw.get_pcie_tput(g_hw.dev, 0u, &v) == 0) out->pcie_tx_kb = (uint32_t)v;
+        /* nvmlDeviceGetPcieThroughput blocks 20ms per call: ONLY call on background daemon thread! */
+        if (include_pcie_tput) {
+            if (g_hw.get_pcie_tput && g_hw.get_pcie_tput(g_hw.dev, 1u, &v) == 0) out->pcie_rx_kb = (uint32_t)v;
+            if (g_hw.get_pcie_tput && g_hw.get_pcie_tput(g_hw.dev, 0u, &v) == 0) out->pcie_tx_kb = (uint32_t)v;
+        }
         if (g_hw.get_clock && g_hw.get_clock(g_hw.dev, 1u, &v) == 0) out->gpu_sm_clock = (uint32_t)v;
         if (g_hw.get_clock && g_hw.get_clock(g_hw.dev, 2u, &v) == 0) out->gpu_mem_clock = (uint32_t)v;
     }
+#else
+    (void)include_pcie_tput;
+#endif
+    return 0;
+}
+
+/* Async background NVML + OS sampler: eliminates 40ms/s HTTP event-loop freezes from PCIe throughput polling. */
+static StrataHwSample g_hw_cached;
+static volatile int g_hw_bg_started = 0;
+#ifdef _WIN32
+static SRWLOCK g_hw_cache_lock = SRWLOCK_INIT;
+static DWORD WINAPI hw_bg_thread_main(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        StrataHwSample tmp;
+        hw_collect_sample(&tmp, 1);
+        AcquireSRWLockExclusive(&g_hw_cache_lock);
+        g_hw_cached = tmp;
+        ReleaseSRWLockExclusive(&g_hw_cache_lock);
+        Sleep(1000u);
+    }
+    return 0;
+}
+#else
+static pthread_mutex_t g_hw_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *hw_bg_thread_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        StrataHwSample tmp;
+        hw_collect_sample(&tmp, 1);
+        pthread_mutex_lock(&g_hw_cache_lock);
+        g_hw_cached = tmp;
+        pthread_mutex_unlock(&g_hw_cache_lock);
+        struct timespec ts = {1, 0};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+#endif
+
+int32_t strata_dl_hw_sample(StrataHwSample *out) {
+    if (!out) return -1;
+    if (!g_hw_bg_started) {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&g_hw_cache_lock);
+        if (!g_hw_bg_started) {
+            hw_collect_sample(&g_hw_cached, 0);
+            HANDLE th = CreateThread(NULL, 0, hw_bg_thread_main, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+            g_hw_bg_started = 1;
+        }
+        *out = g_hw_cached;
+        ReleaseSRWLockExclusive(&g_hw_cache_lock);
+#else
+        pthread_mutex_lock(&g_hw_cache_lock);
+        if (!g_hw_bg_started) {
+            hw_collect_sample(&g_hw_cached, 0);
+            pthread_t th;
+            if (pthread_create(&th, NULL, hw_bg_thread_main, NULL) == 0) pthread_detach(th);
+            g_hw_bg_started = 1;
+        }
+        *out = g_hw_cached;
+        pthread_mutex_unlock(&g_hw_cache_lock);
+#endif
+        return 0;
+    }
+#ifdef _WIN32
+    AcquireSRWLockShared(&g_hw_cache_lock);
+    *out = g_hw_cached;
+    ReleaseSRWLockShared(&g_hw_cache_lock);
+#else
+    pthread_mutex_lock(&g_hw_cache_lock);
+    *out = g_hw_cached;
+    pthread_mutex_unlock(&g_hw_cache_lock);
 #endif
     return 0;
 }
@@ -619,9 +696,12 @@ typedef struct StrataGenRunner {
 #endif
 
     int shutdown;
+    int waiter_stop;
     int active;        /* 1 while worker is executing a generation job */
     int done_ready;    /* 1 once generation returned and result is ready */
     volatile int32_t cancel_flag;
+    uint64_t event_seq;
+    uint64_t woken_seq;
 
     /* Owned copies of request inputs (reused across requests -> zero steady-state allocs) */
     StrataGenRequestC req;
@@ -743,6 +823,7 @@ static int32_t runner_token_cb(
         }
         r->ring_tail = (r->ring_tail + 1u) % STRATA_RING_CAP;
         r->ring_count += 1u;
+        r->event_seq += 1u;
         runner_wake_host(r);
         runner_unlock(r);
         off += take;
@@ -790,6 +871,7 @@ static int32_t runner_mask_cb(
     r->mask_reply_n_cut = 0;
     r->mask_reply_status = 0;
     r->mask_req_pending = 1;
+    r->event_seq += 1u;
     runner_wake_host(r);
 
     while (!r->mask_reply_ready && !r->cancel_flag && !r->shutdown) {
@@ -845,6 +927,7 @@ static void *runner_worker_main(void *arg)
         r->result = res;
         r->done_ready = 1;
         r->active = 0;
+        r->event_seq += 1u;
         runner_wake_host(r);
         runner_unlock(r);
     }
@@ -886,10 +969,12 @@ void strata_dl_gen_destroy(uint64_t runner_h) {
     runner_lock(r);
     r->cancel_flag = 1;
     r->shutdown = 1;
+    r->waiter_stop = 1;
     if (r->active && r->fn_cancel && r->eng) {
         r->fn_cancel(r->eng);
     }
     runner_wake_worker(r);
+    runner_wake_host(r);
     runner_unlock(r);
 #ifdef _WIN32
     WaitForSingleObject(r->thread, INFINITE);
@@ -1125,6 +1210,39 @@ void strata_dl_gen_wait_idle(uint64_t runner_h) {
         runner_wait_host_ms(r, 5u);
     }
     r->done_ready = 0;
+    runner_unlock(r);
+}
+
+/* Blocks off the HTTP event loop until a new token window, grammar mask request, or completion arrives.
+ * Returns: 1 = event ready (wake HTTP server), 0 = timeout, -1 = runner shutting down / waiter stopped. */
+int32_t strata_dl_gen_wait_event(uint64_t runner_h, uint32_t timeout_ms) {
+    StrataGenRunner *r = (StrataGenRunner *)(uintptr_t)runner_h;
+    if (!r) return -1;
+    runner_lock(r);
+    if (!r->shutdown && !r->waiter_stop && r->event_seq == r->woken_seq) {
+        runner_wait_host_ms(r, timeout_ms > 0u ? timeout_ms : 250u);
+    }
+    if (r->shutdown || r->waiter_stop) {
+        runner_unlock(r);
+        return -1;
+    }
+    int32_t ready = 0;
+    if (r->event_seq != r->woken_seq) {
+        r->woken_seq = r->event_seq;
+        ready = 1;
+    } else if (r->ring_count > 0 || r->mask_req_pending || r->done_ready) {
+        ready = 1;
+    }
+    runner_unlock(r);
+    return ready;
+}
+
+void strata_dl_gen_stop_waiter(uint64_t runner_h) {
+    StrataGenRunner *r = (StrataGenRunner *)(uintptr_t)runner_h;
+    if (!r) return;
+    runner_lock(r);
+    r->waiter_stop = 1;
+    runner_wake_host(r);
     runner_unlock(r);
 }
 

@@ -253,6 +253,8 @@ pub fn main() -> u8 {
                     strata_blood.server.StrataTicker(rt.share()),
                 } {
                     let info = strata_blood.engine.Engine.info()
+                    rt.prime_model_meta(info)
+                    let runner_h = strata_blood.engine.Engine.wake_runner()
                     let sigs = std.sys.Signals.open([.Int, .Term])?
                     defer { let _ = try sigs.close() }
                     let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
@@ -269,7 +271,27 @@ pub fn main() -> u8 {
                     if !log_label.is_empty() {
                         std.sys.Stdio.eprintln("  Log file:      $log_label")
                     }
-                    srv.run_on_signals(sigs)?
+                    if runner_h != 0u64 {
+                        rt.set_event_driven(true)
+                        provide { std.tasks.PoolTasks } {
+                            scope {
+                                let waiter = fork {
+                                    loop {
+                                        let wrc = strata_blood.ffi.StrataDlSys.gen_wait_event(runner_h, 250u32)
+                                        if wrc < 0i32 { break }
+                                        if wrc > 0i32 { handle.wake() }
+                                    }
+                                }
+                                defer {
+                                    strata_blood.ffi.StrataDlSys.gen_stop_waiter(runner_h)
+                                    let _ = std.tasks.Task.join_ok(move waiter)
+                                }
+                                srv.run_on_signals(sigs)?
+                            }
+                        }
+                    } else {
+                        srv.run_on_signals(sigs)?
+                    }
                 }
                 0u8
             } catch {

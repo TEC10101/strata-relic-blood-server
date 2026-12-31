@@ -151,7 +151,7 @@ def main() -> int:
             assert msg["content"] == "Prose mentioning <tool_call> safely.", f"got {msg}"
             assert len(chat["choices"][0]["logprobs"]["content"]) > 0
 
-            # 4. OpenAI Chat Completions streaming + stream_options.include_usage + XML tool call
+            # 4. OpenAI Chat Completions streaming + stream_options.include_usage + INCREMENTAL XML tool call streaming
             sse = req_sse(f"{base}/v1/chat/completions", {
                 "model": "Qwen4-35B-A3B-Mock",
                 "messages": [{"role": "user", "content": "mock_tool"}],
@@ -161,7 +161,11 @@ def main() -> int:
             })
             assert sse[-1] == "data: [DONE]"
             chunks = [json.loads(l[6:]) for l in sse if l.startswith("data: {")]
-            assert any("tool_calls" in c["choices"][0].get("delta", {}) for c in chunks if c["choices"])
+            tc_chunks = [c["choices"][0]["delta"]["tool_calls"][0] for c in chunks if c.get("choices") and "tool_calls" in c["choices"][0].get("delta", {})]
+            assert len(tc_chunks) >= 3, f"expected incremental tool_calls SSE chunks (>=3), got {len(tc_chunks)}: {tc_chunks}"
+            assert tc_chunks[0]["function"]["name"] == "read"
+            joined_args = "".join((tc.get("function") or {}).get("arguments", "") for tc in tc_chunks)
+            assert json.loads(joined_args) == {"path": "README.md"}, f"bad streamed tool args: {joined_args!r}"
             assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["completion_tokens"] > 0
 
             # 4b. Exact WebUI smoke test: streaming chat with NO max_tokens (unlimited -> max_ctx - 8 - prompt) and NO stream_options
@@ -251,11 +255,16 @@ def main() -> int:
             anth_sse = req_sse(f"{base}/v1/messages", {
                 "model": "Qwen4-35B-A3B-Mock",
                 "max_tokens": 128,
-                "messages": [{"role": "user", "content": "hi"}],
+                "messages": [{"role": "user", "content": "mock_tool"}],
+                "tools": [{"name": "read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
                 "stream": True,
             })
             assert any("event: message_start" in l for l in anth_sse)
             assert any("event: message_stop" in l for l in anth_sse)
+            anth_deltas = [json.loads(l[6:]) for l in anth_sse if l.startswith("data: {") and '"input_json_delta"' in l]
+            assert len(anth_deltas) >= 2, f"expected incremental Anthropic input_json_delta chunks, got {anth_deltas}"
+            anth_args = "".join(d["delta"]["partial_json"] for d in anth_deltas)
+            assert json.loads(anth_args) == {"path": "README.md"}, f"bad Anthropic streamed tool args: {anth_args!r}"
 
             # 9. Concurrent FIFO queuing (two slow requests at once)
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:

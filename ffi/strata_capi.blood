@@ -436,7 +436,7 @@ pub fn empty_hw_sample_raw() -> StrataHwSampleRaw {
 }
 
 /// Low-level C shim compiled from `c_src/strata_dl.c`.
-pub extern service StrataDlSys {
+pub shareable extern service StrataDlSys {
     fn dlopen(path: std.ffi.CStr) -> u64 = "strata_dl_open"
     fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "strata_dl_sym"
     fn dlclose(handle: u64) -> i32 = "strata_dl_close"
@@ -495,6 +495,8 @@ pub extern service StrataDlSys {
     fn gen_cancel(runner_h: u64) = "strata_dl_gen_cancel"
     fn gen_wait_idle(runner_h: u64) = "strata_dl_gen_wait_idle"
     fn gen_is_busy(runner_h: u64) -> i32 = "strata_dl_gen_is_busy"
+    fn gen_wait_event(runner_h: u64, timeout_ms: u32) -> i32 = "strata_dl_gen_wait_event"
+    fn gen_stop_waiter(runner_h: u64) = "strata_dl_gen_stop_waiter"
     fn enable_console_log(log_path: std.ffi.CStr) -> i32 = "strata_dl_enable_console_log"
 }
 
@@ -885,10 +887,50 @@ priv struct LiveEngineState {
     next_flight_id: u64
     flight: Option<ActiveLiveFlight>
     piece_scratch: Vec<u8>
+    tok_scratch: Vec<i32>
+    prompt_buf: Vec<i32>
+    event_driven: bool
 }
 
 priv fn capi_last_err(tab: StrataCapiTable) -> str needs { StrataDlSys, StrataCapiIndirect } {
     read_cstr_ptr(StrataCapiIndirect.last_error(tab.fp_last_error))
+}
+
+/// Appends encoded token IDs for `text` directly into `dst` using reusable `scratch` (zero steady-state allocs).
+priv fn tok_encode_append_into(
+    tab: StrataCapiTable,
+    tok_h: u64,
+    text: [u8],
+    parse_special: bool,
+    mut scratch: Vec<i32>,
+    mut dst: Vec<i32>,
+) needs { StrataDlSys, StrataCapiIndirect } fails { strata_blood.engine.EngineError } {
+    if text.len() == 0u64 { return }
+    let flags: u32 = if parse_special { STRATA_TOK_PARSE_SPECIAL } else { 0u32 }
+    // Fast capacity estimate: BPE averages ~3.5 bytes/token; reserve len/2 + 64 (falls back cleanly if dense UTF-8/digits).
+    let want_cap: u64 = (text.len() >> 1u64) + 64u64
+    if scratch.len() < want_cap {
+        let grow: u64 = if want_cap > scratch.len() * 2u64 { want_cap } else { scratch.len() * 2u64 }
+        scratch = Vec.filled<i32>(grow, 0i32)
+    }
+    let out_n = U64Cell { value: 0u64 }
+    let cap = scratch.len()
+    let rc = StrataCapiIndirect.tok_encode(tab.fp_tok_encode, tok_h, text, text.len(), flags, mut scratch, cap, mut out_n)
+    if rc == STRATA_ERR_BUFFER_TOO_SMALL {
+        let need = out_n.value + 32u64
+        scratch = Vec.filled<i32>(need, 0i32)
+        let cap2 = scratch.len()
+        let rc2 = StrataCapiIndirect.tok_encode(tab.fp_tok_encode, tok_h, text, text.len(), flags, mut scratch, cap2, mut out_n)
+        if rc2 != STRATA_OK {
+            fail strata_blood.engine.EngineError { kind: .Internal, message: "tok_encode failed: ${capi_last_err(tab)}" }
+        }
+    } else if rc != STRATA_OK {
+        fail strata_blood.engine.EngineError { kind: .Internal, message: "tok_encode failed: ${capi_last_err(tab)}" }
+    }
+    let cnt = out_n.value
+    for i in 0u64..cnt {
+        dst.push(scratch[i])
+    }
 }
 
 priv fn tok_encode_raw(
@@ -1311,6 +1353,9 @@ priv fn init_live_engine_state(cfg: StrataRunConfig) -> std.sync.Mutex<LiveEngin
         next_flight_id: 1u64,
         flight: .None,
         piece_scratch: Vec.filled<u8>(512u64, 0u8),
+        tok_scratch: Vec.filled<i32>(4096u64, 0i32),
+        prompt_buf: Vec.with_capacity<i32>(4096u64),
+        event_driven: false,
     })
 }
 
@@ -1539,6 +1584,13 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
         state.with { s => tok_decode_raw(s.tab, s.tok_h, ids)? }
     }
 
+    fn wake_runner() -> u64 {
+        state.with { mut s =>
+            s.event_driven = true
+            s.runner_h
+        }
+    }
+
     fn start(req: strata_blood.engine.GenRequest) -> u64 fails { strata_blood.engine.EngineError } {
         state.with { mut s =>
             if s.flight is .Some(_) || StrataDlSys.gen_is_busy(s.runner_h) != 0i32 {
@@ -1553,24 +1605,23 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                 s.gen += 1u64
             }
 
-            // Encode prompt (per-segment anti-injection when segments are provided)
-            let prompt_ids: Vec<i32> = Vec.with_capacity<i32>(req.prompt.len() / 3u64 + 32u64)
+            // Encode prompt into reusable buffer (per-segment anti-injection, zero steady-state allocations)
+            s.prompt_buf.clear()
             if req.prompt_segments.len() > 0u64 {
                 for seg in req.prompt_segments {
                     let sb: [u8] = seg.text
                     if sb.len() == 0u64 { continue }
-                    let piece_ids = tok_encode_raw(s.tab, s.tok_h, sb, seg.allow_special)?
-                    for id in piece_ids { prompt_ids.push(id) }
+                    tok_encode_append_into(s.tab, s.tok_h, sb, seg.allow_special, mut s.tok_scratch, mut s.prompt_buf)?
                 }
             } else {
                 let pb: [u8] = req.prompt
-                prompt_ids = tok_encode_raw(s.tab, s.tok_h, pb, true)?
+                tok_encode_append_into(s.tab, s.tok_h, pb, true, mut s.tok_scratch, mut s.prompt_buf)?
             }
-            if prompt_ids.len() == 0u64 {
+            if s.prompt_buf.len() == 0u64 {
                 fail strata_blood.engine.EngineError { kind: .InvalidRequest, message: "empty prompt" }
             }
             let max_ctx: u64 = if s.eng_info.max_context > 0i64 { s.eng_info.max_context.to_u64() } else { 524_288u64 }
-            let eff_max: u64 = fit_max_new_with_slack(prompt_ids.len(), req.sampling.max_tokens, max_ctx, s.cfg.fit_max_tokens)?
+            let eff_max: u64 = fit_max_new_with_slack(s.prompt_buf.len(), req.sampling.max_tokens, max_ctx, s.cfg.fit_max_tokens)?
             let eff_hold: i64 = if req.hold_tokens > 0i64 && req.hold_tokens.to_u64() > eff_max {
                 eff_max.to_i64()
             } else {
@@ -1620,8 +1671,8 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                     s.runner_h,
                     s.eng_h,
                     creq,
-                    prompt_ids,
-                    prompt_ids.len().to_i64(),
+                    s.prompt_buf,
+                    s.prompt_buf.len().to_i64(),
                     raw_biases,
                     raw_biases.len().to_i32(),
                     req.allowed_tokens,
@@ -1652,7 +1703,7 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                 forced_after_think: req.forced_after_think.clone(),
                 want_logprobs: req.top_logprobs >= 0i32,
                 top_logprobs: req.top_logprobs,
-                prompt_tokens: prompt_ids.len().to_u32(),
+                prompt_tokens: s.prompt_buf.len().to_u32(),
                 emitted_tokens: 0u32,
                 draft_windows: 0u64,
                 utf8_carry: std.bytes.Bytes.with_capacity(128u64),
@@ -1674,13 +1725,14 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                 return .Failed { message: "flight handle mismatch" }
             }
 
+            let poll_wait_ms: u32 = if s.event_driven { 0u32 } else { 2u32 }
             loop {
                 let n_toks = I32Cell { value: 0i32 }
                 let has_lps = I32Cell { value: 0i32 }
                 let res = empty_gen_result()
                 let poll_rc = StrataDlSys.gen_poll(
                     s.runner_h,
-                    2u32,
+                    poll_wait_ms,
                     mut fl.tok_buf,
                     mut fl.lp_buf,
                     STRATA_MAX_WINDOW_TOKS.to_i32(),
@@ -1691,7 +1743,7 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                 )
 
                 if poll_rc == POLL_NEED_MASK {
-                    // In-process speculative grammar bitmask rendezvous
+                    // In-process fused speculative grammar bitmask rendezvous (single lock, zero rollback ring churn)
                     let n_drafts: u64 = if fl.mask_meta[0u64] > 0i32 { fl.mask_meta[0u64].to_u64() } else { 0u64 }
                     let max_rows: u64 = if fl.mask_meta[1u64] > 0i32 { fl.mask_meta[1u64].to_u64() } else { 1u64 }
                     let mwords: u64 = if fl.mask_meta[2u64] > 0i32 { fl.mask_meta[2u64].to_u64() } else { 0u64 }
@@ -1706,22 +1758,8 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                         if fl.mask_buf.len() < need {
                             fl.mask_buf = Vec.filled<u32>(need, 0u32)
                         }
-                        let row0 = fl.mask_buf.items.slice_mut(0u64, mwords)
-                        let _ = gs.fill_bitmask(mut row0)
-                        let rows_filled: u64 = 1u64
-                        let pushed: u32 = 0u32
-                        let d_lim: u64 = if n_drafts + 1u64 < max_rows { n_drafts } else { max_rows - 1u64 }
-                        for d in 0u64..d_lim {
-                            if !gs.accept_token(fl.tok_buf[d]) {
-                                break
-                            }
-                            pushed += 1u32
-                            let r_off = rows_filled * mwords
-                            let r_sl = fl.mask_buf.items.slice_mut(r_off, r_off + mwords)
-                            let _ = gs.fill_bitmask(mut r_sl)
-                            rows_filled += 1u64
-                        }
-                        gs.rollback(pushed)
+                        let drafts_sl: [i32] = fl.tok_buf[0u64..n_drafts]
+                        let rows_filled = gs.speculative_masks(drafts_sl, max_rows, mut fl.mask_buf)
                         let no_cut: [i32; 1] = [0i32]
                         let _ = StrataDlSys.gen_supply_mask(s.runner_h, fl.mask_buf, rows_filled.to_i32(), no_cut, 0i32, 0i32)
                     } else {

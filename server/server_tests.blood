@@ -127,3 +127,39 @@ test "allowed_hosts DNS rebinding check matches strata-relic" {
     let wild: [str; 1] = ["*"]
     assert(host_header_allowed("anything.example.org", wild, "127.0.0.1", false))
 }
+
+test "Pull-based parse_openai_chat handles array content, tool history, and declared tools" {
+    let body = "{\"model\":\"Qwen4\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Read \"},{\"type\":\"text\",\"text\":\"main.blood\"}]},{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"Need file\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"main.blood\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"fn main() {}\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}],\"stream\":true}"
+    let parsed = parse_openai_chat(body, "Qwen4", .Qwen4, 248_320u64, SharedSettings {}) catch {
+        ApiError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(parsed.stream)
+    assert(parsed.parse_tools)
+    assert(parsed.tools.len() == 1u64)
+    assert(parsed.tools[0u64].name == "read")
+    assert(parsed.gen.prompt.contains("Read main.blood"))
+    assert(parsed.gen.prompt.contains("<function=read>\n<parameter=path>\nmain.blood\n</parameter>\n</function>"))
+    assert(parsed.gen.prompt.contains("fn main() {}"))
+}
+
+test "Pull-based parse_anthropic_messages handles system, thinking, tool_use, tool_result, and tools" {
+    let body = "{\"model\":\"Qwen4\",\"max_tokens\":512,\"system\":[{\"type\":\"text\",\"text\":\"Be concise.\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},\"messages\":[{\"role\":\"user\",\"content\":\"Check status\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Inspecting\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"stat\",\"input\":{\"path\":\"a.txt\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":\"ok\"}]}],\"tools\":[{\"name\":\"stat\",\"description\":\"Stat file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}]}"
+    let parsed = parse_anthropic_messages(body, "Qwen4", .Qwen4, SharedSettings {}) catch {
+        ApiError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(parsed.kind is .AnthropicMessages)
+    assert(parsed.parse_tools)
+    assert(parsed.gen.hold_tokens == 1024i64)
+    assert(parsed.tools.len() == 1u64)
+    assert(parsed.tools[0u64].name == "stat")
+    assert(parsed.gen.prompt.contains("Be concise."))
+    assert(parsed.gen.prompt.contains("<think>Inspecting</think>"))
+    assert(parsed.gen.prompt.contains("<function=stat>\n<parameter=path>\na.txt\n</parameter>\n</function>"))
+    assert(parsed.gen.prompt.contains("<|im_start|>tool\nok\n<|im_end|>"))
+}

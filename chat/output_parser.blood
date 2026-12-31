@@ -12,6 +12,19 @@ pub enum ChannelKind {
     Content
     Reasoning
     ToolCallJson
+    ToolStart
+    ToolArgsDelta
+    ToolEnd
+}
+
+@derive(Copy, Eq)
+priv enum ToolScanState {
+    Inactive
+    WaitName
+    Between
+    InStringVal
+    InRawVal
+    FuncDone
 }
 
 priv const TAG_THINK_OPEN: [u8] = b"<think>"
@@ -84,8 +97,19 @@ pub struct StreamOutputParser {
     pub tool_buf: std.bytes.Bytes
     pub scratch: std.bytes.Bytes
     pub parse_tools: bool
+    pub stream_tools: bool
     pub by_id: bool
     pub call_counter: u64
+    scan_state: ToolScanState
+    scan_pos: u64
+    scan_first_arg: bool
+    scan_val_started: bool
+    scan_val_start: u64
+    scan_emitted_start: bool
+    scan_tool_schema: str
+    scan_param_name: std.bytes.Bytes
+    scan_param_kind: ParamSchemaKind
+    scan_tmp: std.bytes.Bytes
     fence_char: u8
     fence_len: u64
     at_line_start: bool
@@ -104,6 +128,7 @@ pub struct ParserOpts {
     pub start_in_reasoning: bool = false
     pub parse_tools: bool = false
     pub by_id: bool = false
+    pub stream_tools: bool = false
 }
 
 pub fn StreamOutputParser.new(opts: ParserOpts) -> StreamOutputParser {
@@ -111,10 +136,21 @@ pub fn StreamOutputParser.new(opts: ParserOpts) -> StreamOutputParser {
         state: if opts.start_in_reasoning { .Reasoning } else { .Content },
         pending: std.bytes.Bytes.with_capacity(256u64),
         tool_buf: if opts.parse_tools { std.bytes.Bytes.with_capacity(1024u64) } else { std.bytes.Bytes.new() },
-        scratch: if opts.by_id { std.bytes.Bytes.with_capacity(64u64) } else { std.bytes.Bytes.new() },
+        scratch: if opts.by_id || opts.stream_tools { std.bytes.Bytes.with_capacity(128u64) } else { std.bytes.Bytes.new() },
         parse_tools: opts.parse_tools,
+        stream_tools: opts.stream_tools && opts.parse_tools,
         by_id: opts.by_id,
         call_counter: 0u64,
+        scan_state: .Inactive,
+        scan_pos: 0u64,
+        scan_first_arg: true,
+        scan_val_started: false,
+        scan_val_start: 0u64,
+        scan_emitted_start: false,
+        scan_tool_schema: "",
+        scan_param_name: if opts.stream_tools { std.bytes.Bytes.with_capacity(32u64) } else { std.bytes.Bytes.new() },
+        scan_param_kind: .Unknown,
+        scan_tmp: if opts.stream_tools { std.bytes.Bytes.with_capacity(128u64) } else { std.bytes.Bytes.new() },
         fence_char: 0u8,
         fence_len: 0u64,
         at_line_start: true,
@@ -129,10 +165,24 @@ pub fn StreamOutputParser.new(opts: ParserOpts) -> StreamOutputParser {
     }
 }
 
+priv fn reset_tool_scan(mut p: StreamOutputParser, active: bool) {
+    p.scan_state = if active { .WaitName } else { .Inactive }
+    p.scan_pos = 0u64
+    p.scan_first_arg = true
+    p.scan_val_started = false
+    p.scan_val_start = 0u64
+    p.scan_emitted_start = false
+    p.scan_tool_schema = ""
+    p.scan_param_name.clear()
+    p.scan_param_kind = .Unknown
+    p.scan_tmp.clear()
+}
+
 pub fn StreamOutputParser.seed_forced_opening(mut p: StreamOutputParser, opening: str) {
     if opening.is_empty() { return }
     p.state = .ToolCall
     p.tool_buf.clear()
+    reset_tool_scan(mut p, p.stream_tools)
     if opening.starts_with("<tool_call>") {
         let ob: [u8] = opening
         if ob.len() > 11u64 {
@@ -149,8 +199,10 @@ pub fn StreamOutputParser.reset(mut p: StreamOutputParser, opts: ParserOpts) {
     p.tool_buf.clear()
     p.scratch.clear()
     p.parse_tools = opts.parse_tools
+    p.stream_tools = opts.stream_tools && opts.parse_tools
     p.by_id = opts.by_id
     p.call_counter = 0u64
+    reset_tool_scan(mut p, false)
     reset_code_tracker(mut p)
 }
 
@@ -514,9 +566,266 @@ priv fn emit_clean_text(
     }
 }
 
+/// Returns the longest prefix of `s` that ends on a complete UTF-8 codepoint boundary
+/// (so streaming string deltas never split a 2/3/4-byte UTF-8 character or PUA control mark).
+priv fn safe_utf8_prefix_len(s: [u8]) -> u64 {
+    let n = s.len()
+    if n == 0u64 { return 0u64 }
+    let i = n
+    let back: u64 = 0u64
+    while i > 0u64 && back < 4u64 {
+        let b = s[i - 1u64]
+        if (b & 0x80u8) == 0u8 {
+            return n
+        }
+        if (b & 0xC0u8) != 0x80u8 {
+            let need: u64 = if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            let have = n - (i - 1u64)
+            return if have >= need { n } else { i - 1u64 }
+        }
+        i -= 1u64
+        back += 1u64
+    }
+    n
+}
+
+/// Appends JSON-escaped contents of `raw` (unmarking any PUA sentinels, WITHOUT outer quotes) into `dst`.
+priv fn push_json_escaped_inner(mut dst: std.bytes.Bytes, mut tmp: std.bytes.Bytes, raw: [u8]) {
+    if raw.len() == 0u64 { return }
+    tmp.clear()
+    if has_control_marks(raw) {
+        let um = unmark_str(raw)
+        std.json.push_str(mut tmp, um)
+    } else {
+        std.json.push_str_bytes(mut tmp, raw)
+    }
+    if tmp.len() >= 2u64 {
+        dst.push_bytes(tmp.view_range(1u64, tmp.len() - 1u64))
+    }
+}
+
+/// Advances incremental streaming of a Qwen XML tool call inside `p.tool_buf[0..limit]`.
+/// Emits `ToolStart` as soon as `<function=NAME>` arrives, streams `StringOnly` parameters
+/// token-by-token as JSON string deltas, and emits non-string / unknown-schema parameters as
+/// soon as each `</parameter>` closes.
+priv fn advance_tool_scan(
+    mut p: StreamOutputParser,
+    tools: [ToolDef],
+    limit: u64,
+    final: bool,
+    close_tag: [u8],
+    open_tag: [u8],
+    emit: (ChannelKind, [u8]) -> (),
+) {
+    if !p.stream_tools { return }
+    let f_start: [u8] = b"<function="
+    let p_start: [u8] = b"<parameter="
+    let p_end: [u8] = b"</parameter>"
+    let f_end: [u8] = b"</function>"
+    loop {
+        let buf = p.tool_buf.view_range(0u64, limit)
+        match p.scan_state {
+            .Inactive | .FuncDone => return
+            .WaitName => {
+                let pos = skip_ws(buf, p.scan_pos)
+                if pos >= limit { return }
+                if buf[pos] == '{' {
+                    p.scan_state = .Inactive
+                    return
+                }
+                if !slice_starts_with(buf, pos, f_start) {
+                    if !final && is_prefix_of_tag(buf, pos, f_start) { return }
+                    p.scan_state = .Inactive
+                    return
+                }
+                let gt = buf.find_byte(pos + f_start.len(), limit, '>')
+                if gt >= limit { return }
+                let name_bytes = trim_ws_slice(buf[(pos + f_start.len())..gt])
+                if !is_valid_func_name(name_bytes) {
+                    p.scan_state = .Inactive
+                    return
+                }
+                let name_str = unmark_str(name_bytes)
+                p.scan_tool_schema = find_tool_schema_json(tools, name_str)
+                p.scan_emitted_start = true
+                p.scan_first_arg = true
+                let nb: [u8] = name_str
+                emit(.ToolStart, nb)
+                emit(.ToolArgsDelta, b"{")
+                p.scan_pos = gt + 1u64
+                p.scan_state = .Between
+            }
+            .Between => {
+                p.scan_pos = skip_ws(buf, p.scan_pos)
+                if p.scan_pos >= limit { return }
+                if slice_starts_with(buf, p.scan_pos, p_start) {
+                    let pgt = buf.find_byte(p.scan_pos + p_start.len(), limit, '>')
+                    if pgt >= limit { return }
+                    let pname = trim_ws_slice(buf[(p.scan_pos + p_start.len())..pgt])
+                    p.scan_pos = pgt + 1u64
+                    if pname.len() == 0u64 { continue }
+                    p.scan_param_name.clear()
+                    p.scan_param_name.push_bytes(pname)
+                    p.scan_param_kind = classify_param_schema(p.scan_tool_schema, pname)
+                    if p.scan_param_kind is .StringOnly {
+                        p.scratch.clear()
+                        if !p.scan_first_arg { p.scratch.push_byte(',') }
+                        p.scan_first_arg = false
+                        let pstr = unmark_str(pname)
+                        std.json.push_str(mut p.scratch, pstr)
+                        p.scratch.push_bytes(b":\"")
+                        emit(.ToolArgsDelta, p.scratch.view_of())
+                        p.scan_val_started = false
+                        p.scan_val_start = p.scan_pos
+                        p.scan_state = .InStringVal
+                    } else {
+                        p.scan_val_started = false
+                        p.scan_val_start = p.scan_pos
+                        p.scan_state = .InRawVal
+                    }
+                } else if slice_starts_with(buf, p.scan_pos, f_end) {
+                    p.scan_pos += f_end.len()
+                    p.scan_state = .FuncDone
+                    return
+                } else {
+                    return
+                }
+            }
+            .InStringVal => {
+                if !p.scan_val_started {
+                    if p.scan_pos >= limit { return }
+                    if buf[p.scan_pos] == '\n' {
+                        p.scan_pos += 1u64
+                    }
+                    p.scan_val_started = true
+                    p.scan_val_start = p.scan_pos
+                }
+                let rest = buf[p.scan_pos..limit]
+                if rest.len() == 0u64 { return }
+                let has_lt = rest.find_byte(0u64, rest.len(), '<') < rest.len()
+                if !has_lt && !final {
+                    let safe = rest.len()
+                    if safe > 0u64 && rest[safe - 1u64] == '\n' {
+                        safe -= 1u64
+                    }
+                    safe = safe_utf8_prefix_len(rest[0u64..safe])
+                    if safe > 0u64 {
+                        p.scratch.clear()
+                        push_json_escaped_inner(mut p.scratch, mut p.scan_tmp, rest[0u64..safe])
+                        if p.scratch.len() > 0u64 {
+                            emit(.ToolArgsDelta, p.scratch.view_of())
+                        }
+                        p.scan_pos += safe
+                    }
+                    return
+                }
+                let pend = find_param_end(buf, p.scan_val_start, final, p.scan_param_name.view_of(), true, close_tag, open_tag)
+                if pend >= 0i64 {
+                    let abs_end = p.scan_val_start + pend.to_u64()
+                    let emit_end = abs_end
+                    if emit_end > p.scan_val_start && buf[emit_end - 1u64] == '\n' && (emit_end - 1u64) >= p.scan_pos {
+                        emit_end -= 1u64
+                    }
+                    p.scratch.clear()
+                    if emit_end > p.scan_pos {
+                        push_json_escaped_inner(mut p.scratch, mut p.scan_tmp, buf[p.scan_pos..emit_end])
+                    }
+                    p.scratch.push_byte('"')
+                    emit(.ToolArgsDelta, p.scratch.view_of())
+                    p.scan_pos = abs_end + p_end.len()
+                    p.scan_state = .Between
+                    continue
+                }
+                let safe: u64 = if pend == -2i64 {
+                    let first_close = std.bytes.find(rest, 0u64, rest.len(), p_end)
+                    if first_close < rest.len() { first_close } else { 0u64 }
+                } else {
+                    rest.len() - partial_suffix_len(rest, p_end)
+                }
+                if !final && safe > 0u64 && rest[safe - 1u64] == '\n' {
+                    safe -= 1u64
+                }
+                if !final {
+                    safe = safe_utf8_prefix_len(rest[0u64..safe])
+                }
+                if safe > 0u64 {
+                    p.scratch.clear()
+                    push_json_escaped_inner(mut p.scratch, mut p.scan_tmp, rest[0u64..safe])
+                    if p.scratch.len() > 0u64 {
+                        emit(.ToolArgsDelta, p.scratch.view_of())
+                    }
+                    p.scan_pos += safe
+                }
+                return
+            }
+            .InRawVal => {
+                let allow_reopen: bool = !(p.scan_param_kind is .NonString)
+                let pend = find_param_end(buf, p.scan_val_start, final, p.scan_param_name.view_of(), allow_reopen, close_tag, open_tag)
+                if pend < 0i64 { return }
+                let abs_end = p.scan_val_start + pend.to_u64()
+                let vs = p.scan_val_start
+                let ve = abs_end
+                if vs < ve && buf[vs] == '\n' { vs += 1u64 }
+                if vs < ve && buf[ve - 1u64] == '\n' { ve -= 1u64 }
+                p.scratch.clear()
+                if !p.scan_first_arg { p.scratch.push_byte(',') }
+                p.scan_first_arg = false
+                let pstr = unmark_str(p.scan_param_name.view_of())
+                std.json.push_str(mut p.scratch, pstr)
+                p.scratch.push_byte(':')
+                push_encoded_param_value(mut p.scratch, buf[vs..ve], p.scan_param_kind)
+                emit(.ToolArgsDelta, p.scratch.view_of())
+                p.scan_pos = abs_end + p_end.len()
+                p.scan_state = .Between
+            }
+        }
+    }
+}
+
+/// Closes an incrementally streamed XML tool call (emitting any closing quote, `}`, and `ToolEnd`).
+priv fn close_tool_scan(mut p: StreamOutputParser, limit: u64, emit: (ChannelKind, [u8]) -> ()) {
+    if !p.scan_emitted_start { return }
+    p.scratch.clear()
+    if p.scan_state is .InStringVal {
+        let buf = p.tool_buf.view_range(0u64, limit)
+        if limit > p.scan_pos {
+            let emit_end = limit
+            if emit_end > p.scan_val_start && buf[emit_end - 1u64] == '\n' && (emit_end - 1u64) >= p.scan_pos {
+                emit_end -= 1u64
+            }
+            if emit_end > p.scan_pos {
+                push_json_escaped_inner(mut p.scratch, mut p.scan_tmp, buf[p.scan_pos..emit_end])
+            }
+        }
+        p.scratch.push_byte('"')
+    }
+    p.scratch.push_byte('}')
+    emit(.ToolArgsDelta, p.scratch.view_of())
+    emit(.ToolEnd, b"")
+    reset_tool_scan(mut p, false)
+}
+
 pub fn StreamOutputParser.feed(
     mut p: StreamOutputParser,
     delta: [u8],
+    emit: (ChannelKind, [u8]) -> (),
+) {
+    let empty_tools: [ToolDef; 0] = []
+    p.feed_with_tools(delta, empty_tools, emit)
+}
+
+pub fn StreamOutputParser.feed_with_tools(
+    mut p: StreamOutputParser,
+    delta: [u8],
+    tools: [ToolDef],
     emit: (ChannelKind, [u8]) -> (),
 ) {
     if p.pending.len() == 0u64 {
@@ -667,6 +976,7 @@ pub fn StreamOutputParser.feed(
                         }
                         p.pending.consume(pos_call + call_open_tag.len())
                         p.tool_buf.clear()
+                        reset_tool_scan(mut p, p.stream_tools)
                         p.state = .ToolCall
                     } else {
                         if pos_call > 0u64 {
@@ -699,6 +1009,7 @@ pub fn StreamOutputParser.feed(
                         }
                         p.pending.consume(call_open_tag.len())
                         p.tool_buf.clear()
+                        reset_tool_scan(mut p, p.stream_tools)
                         p.state = .ToolCall
                     }
                 } else {
@@ -724,8 +1035,17 @@ pub fn StreamOutputParser.feed(
                         }
                         p.pending.consume(pos + call_close_tag.len())
                         p.call_counter += 1u64
-                        emit(.ToolCallJson, p.tool_buf.view_of())
+                        let tlen = p.tool_buf.len()
+                        if p.stream_tools {
+                            advance_tool_scan(mut p, tools, tlen, true, call_close_tag, call_open_tag, emit)
+                        }
+                        if p.scan_emitted_start {
+                            close_tool_scan(mut p, tlen, emit)
+                        } else {
+                            emit(.ToolCallJson, p.tool_buf.view_of())
+                        }
                         p.tool_buf.clear()
+                        reset_tool_scan(mut p, false)
                         p.state = .Content
                     } else {
                         let hold: u64 = partial_suffix_len(p.pending, call_close_tag)
@@ -733,6 +1053,10 @@ pub fn StreamOutputParser.feed(
                         if safe > 0u64 {
                             p.tool_buf.push_bytes(p.pending.view_range(0u64, safe))
                             p.pending.consume(safe)
+                            if p.stream_tools {
+                                let tlen = p.tool_buf.len()
+                                advance_tool_scan(mut p, tools, tlen, false, call_close_tag, call_open_tag, emit)
+                            }
                         }
                         break
                     }
@@ -746,10 +1070,22 @@ pub fn StreamOutputParser.feed(
                             p.pending.push_bytes(p.tool_buf.view_range(after_close, p.tool_buf.len()))
                         }
                         p.call_counter += 1u64
-                        emit(.ToolCallJson, p.tool_buf.view_range(0u64, end_pos))
+                        if p.stream_tools {
+                            advance_tool_scan(mut p, tools, end_pos, true, call_close_tag, call_open_tag, emit)
+                        }
+                        if p.scan_emitted_start {
+                            close_tool_scan(mut p, end_pos, emit)
+                        } else {
+                            emit(.ToolCallJson, p.tool_buf.view_range(0u64, end_pos))
+                        }
                         p.tool_buf.clear()
+                        reset_tool_scan(mut p, false)
                         p.state = .Content
                     } else {
+                        if p.stream_tools {
+                            let tlen = p.tool_buf.len()
+                            advance_tool_scan(mut p, tools, tlen, false, call_close_tag, call_open_tag, emit)
+                        }
                         break
                     }
                 }
@@ -758,7 +1094,7 @@ pub fn StreamOutputParser.feed(
     }
 }
 
-pub fn StreamOutputParser.finish(mut p: StreamOutputParser, emit: (ChannelKind, [u8]) -> ()) {
+pub fn StreamOutputParser.finish_with_tools(mut p: StreamOutputParser, tools: [ToolDef], emit: (ChannelKind, [u8]) -> ()) {
     let call_open_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_CALL_OPEN } else { TAG_CALL_OPEN }
     let call_close_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_CALL_CLOSE } else { TAG_CALL_CLOSE }
     let rem: u64 = p.pending.len()
@@ -809,20 +1145,33 @@ pub fn StreamOutputParser.finish(mut p: StreamOutputParser, emit: (ChannelKind, 
                     let after_close = end_pos + call_close_tag.len()
                     let tail_len = p.tool_buf.len() - after_close
                     p.call_counter += 1u64
-                    emit(.ToolCallJson, p.tool_buf.view_range(0u64, end_pos))
+                    if p.stream_tools {
+                        advance_tool_scan(mut p, tools, end_pos, true, call_close_tag, call_open_tag, emit)
+                    }
+                    if p.scan_emitted_start {
+                        close_tool_scan(mut p, end_pos, emit)
+                    } else {
+                        emit(.ToolCallJson, p.tool_buf.view_range(0u64, end_pos))
+                    }
                     if tail_len > 0u64 {
                         let tail = p.tool_buf.view_range(after_close, p.tool_buf.len())
                         emit_clean_text(mut p.scratch, .Content, tail, emit)
                     }
                     p.tool_buf.clear()
+                    reset_tool_scan(mut p, false)
                     p.state = .Content
                     return
                 }
             }
-            if p.tool_buf.len() > 0u64 {
+            if p.scan_emitted_start {
+                let tlen = p.tool_buf.len()
+                advance_tool_scan(mut p, tools, tlen, true, call_close_tag, call_open_tag, emit)
+                close_tool_scan(mut p, tlen, emit)
+            } else if p.tool_buf.len() > 0u64 {
                 emit_clean_text(mut p.scratch, .Content, p.tool_buf.view_of(), emit)
             }
             p.tool_buf.clear()
+            reset_tool_scan(mut p, false)
             p.state = .Content
         }
     }
