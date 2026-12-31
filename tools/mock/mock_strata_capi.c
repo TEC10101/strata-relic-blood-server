@@ -275,6 +275,7 @@ STRATA_CAPI_EXPORT int32_t strata_engine_generate(
             seq[seq_n++] = TOK_THINK_END;
         }
         push_str_toks(seq, &seq_n, 512, "{\"ok\":true,\"engine\":\"strata-blood\"}");
+        seq[seq_n++] = TOK_IM_END;
     } else if (prompt_contains(req->prompt_tokens, req->prompt_len, "mock_tool")) {
         if (!think_off) {
             push_str_toks(seq, &seq_n, 512, "Need to call read.");
@@ -283,21 +284,25 @@ STRATA_CAPI_EXPORT int32_t strata_engine_generate(
         seq[seq_n++] = TOK_CALL_OPEN;
         push_str_toks(seq, &seq_n, 512, "\n<function=read>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n");
         seq[seq_n++] = TOK_CALL_END;
+        seq[seq_n++] = TOK_IM_END;
     } else if (prompt_contains(req->prompt_tokens, req->prompt_len, "mock_stop")) {
         if (!think_off) seq[seq_n++] = TOK_THINK_END;
         push_str_toks(seq, &seq_n, 512, "Hello world STOP_HERE ignored tail");
+        seq[seq_n++] = TOK_IM_END;
     } else if (prompt_contains(req->prompt_tokens, req->prompt_len, "mock_literal_tags")) {
         if (!think_off) {
             push_str_toks(seq, &seq_n, 512, "Thinking with literal </think> text");
             seq[seq_n++] = TOK_THINK_END;
         }
         push_str_toks(seq, &seq_n, 512, "Prose mentioning <tool_call> safely.");
+        seq[seq_n++] = TOK_IM_END;
     } else {
         if (!think_off) {
             push_str_toks(seq, &seq_n, 512, "Mock thinking.");
             seq[seq_n++] = TOK_THINK_END;
         }
         push_str_toks(seq, &seq_n, 512, "Hello from mock strata_capi!");
+        seq[seq_n++] = TOK_IM_END;
     }
 
     int max_new = req->max_new > 0 ? req->max_new : 512;

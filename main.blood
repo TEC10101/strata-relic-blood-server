@@ -179,6 +179,7 @@ pub fn main() -> u8 {
                 return try {
                     let rt = strata_blood.server.ServerRuntime.new(move cfg)?
                     defer strata_blood.server.ServerRuntime.release(move rt)
+                    rt.sample_hw_now()
                     provide {
                         http.SseHub.Memory(http.SseHubConfig {}),
                         strata_blood.engine.Engine.Sim(model_label),
@@ -236,6 +237,7 @@ pub fn main() -> u8 {
                 }
                 let rt = strata_blood.server.ServerRuntime.new(move rt_cfg)?
                 defer strata_blood.server.ServerRuntime.release(move rt)
+                rt.sample_hw_now()
                 provide {
                     http.SseHub.Memory(http.SseHubConfig {}),
                     strata_blood.ffi.LiveEngine(cfg),

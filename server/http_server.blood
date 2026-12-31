@@ -224,6 +224,16 @@ pub fn ServerRuntime.attach_wake(rt: ServerRuntime, move handle: http.ServerHand
     }
 }
 
+pub fn ServerRuntime.sample_hw_now(rt: ServerRuntime) needs {
+    HwTelemetry,
+} {
+    let hw = HwTelemetry.sample()
+    let now_ns = std.perf.now_ns()
+    std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        record_tick_sample(mut st.ui, move hw, now_ns)
+    }
+}
+
 priv fn yield_pull(rt: ServerRuntime) -> http.PullStep {
     let handle: Option<http.ServerHandle> = std.sync.Shared.with_mutex(rt.inner) { st =>
         if st.wake is .Some(h) { .Some(h.share()) } else { .None }
