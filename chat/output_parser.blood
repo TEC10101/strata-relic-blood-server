@@ -1,0 +1,1114 @@
+namespace strata_blood.chat
+
+@derive(Copy, Eq, Show)
+pub enum ParseState {
+    Content
+    Reasoning
+    ToolCall
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelKind {
+    Content
+    Reasoning
+    ToolCallJson
+}
+
+priv const TAG_THINK_OPEN: [u8] = b"<think>"
+priv const TAG_THINK_CLOSE: [u8] = b"</think>"
+priv const TAG_CALL_OPEN: [u8] = b"<tool_call>"
+priv const TAG_CALL_CLOSE: [u8] = b"</tool_call>"
+
+/// Fast zero-alloc check whether `buf` contains any 4-byte PUA control mark (`0xF3 0xB0 0xB8 0x8x`).
+pub fn has_control_marks(buf: [u8]) -> bool {
+    let n = buf.len()
+    if n < 4u64 { return false }
+    let limit = n - 3u64
+    let i: u64 = 0u64
+    while i < limit {
+        let p = buf.find_byte(i, limit, 0xF3u8)
+        if p >= limit { return false }
+        if buf[p + 1u64] == 0xB0u8 && buf[p + 2u64] == 0xB8u8 {
+            let b3 = buf[p + 3u64]
+            if b3 == 0x81u8 || b3 == 0x82u8 || b3 == 0x87u8 || b3 == 0x88u8 {
+                return true
+            }
+        }
+        i = p + 1u64
+    }
+    false
+}
+
+/// Replaces any 4-byte PUA control sentinel marks in `src` with their literal ASCII tags into `dst`.
+pub fn push_unmarked_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && src[i] == 0xF3u8 && src[i + 1u64] == 0xB0u8 && src[i + 2u64] == 0xB8u8 {
+            let b3 = src[i + 3u64]
+            if b3 == 0x81u8 {
+                dst.push_bytes(b"<think>")
+                i += 4u64
+                continue
+            } else if b3 == 0x82u8 {
+                dst.push_bytes(b"</think>")
+                i += 4u64
+                continue
+            } else if b3 == 0x87u8 {
+                dst.push_bytes(b"</tool_call>")
+                i += 4u64
+                continue
+            } else if b3 == 0x88u8 {
+                dst.push_bytes(b"<tool_call>")
+                i += 4u64
+                continue
+            }
+        }
+        dst.push_byte(src[i])
+        i += 1u64
+    }
+}
+
+pub fn unmark_str(src: [u8]) -> str {
+    if !has_control_marks(src) {
+        return std.text.from_utf8_lossy(src)
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    push_unmarked_bytes(mut out, src)
+    out.to_str() ?? std.text.from_utf8_lossy(src)
+}
+
+pub struct StreamOutputParser {
+    pub state: ParseState
+    pub pending: std.bytes.Bytes
+    pub tool_buf: std.bytes.Bytes
+    pub scratch: std.bytes.Bytes
+    pub parse_tools: bool
+    pub by_id: bool
+    pub call_counter: u64
+    fence_char: u8
+    fence_len: u64
+    at_line_start: bool
+    line_spaces: u64
+    line_has_text: bool
+    prev_blank: bool
+    in_indented: bool
+    inline_backticks: bool
+    line_fence_run: u64
+    line_fence_char: u8
+    line_fence_only: bool
+}
+
+@derive(Copy)
+pub struct ParserOpts {
+    pub start_in_reasoning: bool = false
+    pub parse_tools: bool = false
+    pub by_id: bool = false
+}
+
+pub fn StreamOutputParser.new(opts: ParserOpts) -> StreamOutputParser {
+    StreamOutputParser {
+        state: if opts.start_in_reasoning { .Reasoning } else { .Content },
+        pending: std.bytes.Bytes.with_capacity(256u64),
+        tool_buf: if opts.parse_tools { std.bytes.Bytes.with_capacity(1024u64) } else { std.bytes.Bytes.new() },
+        scratch: if opts.by_id { std.bytes.Bytes.with_capacity(64u64) } else { std.bytes.Bytes.new() },
+        parse_tools: opts.parse_tools,
+        by_id: opts.by_id,
+        call_counter: 0u64,
+        fence_char: 0u8,
+        fence_len: 0u64,
+        at_line_start: true,
+        line_spaces: 0u64,
+        line_has_text: false,
+        prev_blank: false,
+        in_indented: false,
+        inline_backticks: false,
+        line_fence_run: 0u64,
+        line_fence_char: 0u8,
+        line_fence_only: true,
+    }
+}
+
+pub fn StreamOutputParser.seed_forced_opening(mut p: StreamOutputParser, opening: str) {
+    if opening.is_empty() { return }
+    p.state = .ToolCall
+    p.tool_buf.clear()
+    if opening.starts_with("<tool_call>") {
+        let ob: [u8] = opening
+        if ob.len() > 11u64 {
+            p.tool_buf.push_bytes(ob[11u64..ob.len()])
+        }
+    } else {
+        p.tool_buf.push_str(opening)
+    }
+}
+
+pub fn StreamOutputParser.reset(mut p: StreamOutputParser, opts: ParserOpts) {
+    p.state = if opts.start_in_reasoning { .Reasoning } else { .Content }
+    p.pending.clear()
+    p.tool_buf.clear()
+    p.scratch.clear()
+    p.parse_tools = opts.parse_tools
+    p.by_id = opts.by_id
+    p.call_counter = 0u64
+    reset_code_tracker(mut p)
+}
+
+priv fn reset_code_tracker(mut p: StreamOutputParser) {
+    p.fence_char = 0u8
+    p.fence_len = 0u64
+    p.at_line_start = true
+    p.line_spaces = 0u64
+    p.line_has_text = false
+    p.prev_blank = false
+    p.in_indented = false
+    p.inline_backticks = false
+    p.line_fence_run = 0u64
+    p.line_fence_char = 0u8
+    p.line_fence_only = true
+}
+
+priv fn tracker_in_code(p: StreamOutputParser) -> bool {
+    if p.fence_char != 0u8 { return true }
+    let pending_leading_bt = p.line_fence_char == '`' && p.line_fence_only && p.line_fence_run > 0u64 && p.line_fence_run < 3u64
+    if p.inline_backticks != pending_leading_bt { return true }
+    if (p.prev_blank || p.in_indented) && p.line_spaces >= 4u64 { return true }
+    false
+}
+
+priv fn track_code_bytes(mut p: StreamOutputParser, data: [u8]) {
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i]
+        if b == '\n' {
+            let was_fenced = p.fence_char != 0u8
+            if was_fenced {
+                if p.line_fence_char == p.fence_char && p.line_fence_run >= p.fence_len && p.line_fence_only {
+                    p.fence_char = 0u8
+                    p.fence_len = 0u64
+                }
+            } else if p.line_fence_run >= 3u64 && (p.line_fence_char == '`' || p.line_fence_char == '~') {
+                p.fence_char = p.line_fence_char
+                p.fence_len = p.line_fence_run
+                p.inline_backticks = false
+            } else if p.line_fence_char == '`' && p.line_fence_only && p.line_fence_run > 0u64 && p.line_fence_run < 3u64 {
+                p.inline_backticks = !p.inline_backticks
+            }
+            if was_fenced || p.fence_char != 0u8 {
+                p.prev_blank = false
+                p.in_indented = false
+            } else if !p.line_has_text {
+                p.prev_blank = true
+                p.in_indented = false
+                p.inline_backticks = false
+            } else if p.line_spaces >= 4u64 {
+                p.in_indented = p.prev_blank || p.in_indented
+                p.prev_blank = false
+            } else {
+                p.prev_blank = false
+                p.in_indented = false
+            }
+            p.at_line_start = true
+            p.line_spaces = 0u64
+            p.line_has_text = false
+            p.line_fence_run = 0u64
+            p.line_fence_char = 0u8
+            p.line_fence_only = true
+        } else if b == '\r' {
+            ()
+        } else {
+            if p.at_line_start {
+                if b == ' ' {
+                    p.line_spaces += 1u64
+                    i += 1u64
+                    continue
+                } else if b == '\t' {
+                    p.line_spaces += 4u64
+                    i += 1u64
+                    continue
+                } else {
+                    p.at_line_start = false
+                    p.line_has_text = true
+                    if b == '`' || b == '~' {
+                        p.line_fence_char = b
+                        p.line_fence_run = 1u64
+                        p.line_fence_only = true
+                    } else {
+                        p.line_fence_only = false
+                    }
+                }
+            } else {
+                p.line_has_text = true
+                if p.line_fence_char != 0u8 && p.line_fence_only && b == p.line_fence_char {
+                    p.line_fence_run += 1u64
+                } else {
+                    if p.fence_char == 0u8 && p.line_fence_char == '`' && p.line_fence_only && p.line_fence_run > 0u64 && p.line_fence_run < 3u64 {
+                        p.inline_backticks = !p.inline_backticks
+                        p.line_fence_char = 0u8
+                    }
+                    if b != ' ' && b != '\t' {
+                        p.line_fence_only = false
+                    }
+                    if p.fence_char == 0u8 && b == '`' {
+                        let run: u64 = 1u64
+                        while i + run < n && data[i + run] == '`' {
+                            run += 1u64
+                        }
+                        p.inline_backticks = !p.inline_backticks
+                        if run > 1u64 {
+                            i += run
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn partial_suffix_len(buf: [u8], tag: [u8]) -> u64 {
+    let blen: u64 = buf.len()
+    let tlen: u64 = tag.len()
+    if blen == 0u64 || tlen <= 1u64 { return 0u64 }
+    let max_k: u64 = if blen < tlen - 1u64 { blen } else { tlen - 1u64 }
+    loop (k: u64 = max_k) {
+        if k == 0u64 { break 0u64 }
+        if buf[blen - k..blen].eq(tag[0u64..k]) {
+            break k
+        }
+        continue(k - 1u64)
+    }
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn skip_ws(buf: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < buf.len() && is_ascii_ws(buf[i]) {
+        i += 1u64
+    }
+    i
+}
+
+pub fn slice_starts_with(buf: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > buf.len() { return false }
+    buf[pos..pos + pat.len()].eq(pat)
+}
+
+pub fn is_prefix_of_tag(buf: [u8], pos: u64, pat: [u8]) -> bool {
+    let rem = buf.len() - pos
+    if rem == 0u64 || rem >= pat.len() { return false }
+    buf[pos..buf.len()].eq(pat[0u64..rem])
+}
+
+pub fn trim_ws_slice(s: [u8]) -> [u8] {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && is_ascii_ws(s[a]) { a += 1u64 }
+    while b > a && is_ascii_ws(s[b - 1u64]) { b -= 1u64 }
+    s[a..b]
+}
+
+priv fn count_quoted_func_opens(buf: [u8], limit: u64) -> u64 {
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    let ftag: [u8] = b"<function="
+    while i < limit {
+        let p = std.bytes.find(buf, i, limit, ftag)
+        if p >= limit { break }
+        let gt = buf.find_byte(p + ftag.len(), limit, '>')
+        if gt >= limit { break }
+        let valid_name = gt > p + ftag.len()
+        if valid_name {
+            for k in (p + ftag.len())..gt {
+                let c = buf[k]
+                if c == '<' || is_ascii_ws(c) {
+                    valid_name = false
+                    break
+                }
+            }
+        }
+        if valid_name {
+            let after = skip_ws(buf, gt + 1u64)
+            if slice_starts_with(buf, after, b"<parameter=") || slice_starts_with(buf, after, b"</function>") {
+                cnt += 1u64
+            }
+        }
+        i = gt + 1u64
+    }
+    cnt
+}
+
+priv fn count_substr(buf: [u8], limit: u64, pat: [u8]) -> u64 {
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let p = std.bytes.find(buf, i, limit, pat)
+        if p >= limit { break }
+        cnt += 1u64
+        i = p + pat.len()
+    }
+    cnt
+}
+
+priv fn full_close_end(buf: [u8], at: u64, close_tag: [u8]) -> Option<u64> {
+    let s1 = skip_ws(buf, at + 12u64)
+    if !slice_starts_with(buf, s1, b"</function>") { return .None }
+    let s2 = skip_ws(buf, s1 + 11u64)
+    if slice_starts_with(buf, s2, close_tag) {
+        .Some(s2 + close_tag.len())
+    } else {
+        .None
+    }
+}
+
+priv fn closes_again_after(buf: [u8], start: u64, final: bool, close_tag: [u8], open_tag: [u8]) -> i32 {
+    let s = skip_ws(buf, start)
+    if s >= buf.len() {
+        return if final { 0i32 } else { -1i32 }
+    }
+    let open_pos = std.bytes.find(buf, start, buf.len(), open_tag)
+    let p_end: [u8] = b"</parameter>"
+    let at = std.bytes.find(buf, start, buf.len(), p_end)
+    while at < buf.len() && at < open_pos {
+        if full_close_end(buf, at, close_tag) is .Some(_) {
+            return 1i32
+        }
+        at = std.bytes.find(buf, at + 1u64, buf.len(), p_end)
+    }
+    if final || open_pos < buf.len() { 0i32 } else { -1i32 }
+}
+
+priv fn find_param_end(
+    buf: [u8],
+    body_start: u64,
+    final: bool,
+    param_name: [u8],
+    check_reopen: bool,
+    close_tag: [u8],
+    open_tag: [u8],
+) -> i64 {
+    let sub = buf[body_start..buf.len()]
+    let p_end: [u8] = b"</parameter>"
+    let p_start: [u8] = b"<parameter="
+    let f_end: [u8] = b"</function>"
+    let at = std.bytes.find(sub, 0u64, sub.len(), p_end)
+    let fallback: i64 = -1i64
+    while at < sub.len() {
+        let after = skip_ws(sub, at + p_end.len())
+        let cand: i64 = -1i64
+        if slice_starts_with(sub, after, p_start) {
+            let gt = sub.find_byte(after + p_start.len(), sub.len(), '>')
+            if gt >= sub.len() {
+                cand = if final { at.to_i64() } else { -2i64 }
+            } else {
+                let next_name = sub[(after + p_start.len())..gt]
+                let trimmed_next = trim_ws_slice(next_name)
+                if !check_reopen || !trimmed_next.eq(param_name) {
+                    cand = at.to_i64()
+                }
+            }
+        } else if slice_starts_with(sub, after, f_end) {
+            match full_close_end(sub, at, close_tag) {
+                .Some(end_pos) => {
+                    let again = closes_again_after(sub, end_pos, final, close_tag, open_tag)
+                    if again < 0i32 {
+                        cand = -2i64
+                    } else if again == 0i32 {
+                        cand = at.to_i64()
+                    }
+                }
+                .None => {
+                    let tail = skip_ws(sub, after + f_end.len())
+                    if !final && (tail >= sub.len() || is_prefix_of_tag(sub, tail, close_tag)) {
+                        cand = -2i64
+                    } else {
+                        cand = at.to_i64()
+                    }
+                }
+            }
+        } else if after >= sub.len() || is_prefix_of_tag(sub, after, p_start) || is_prefix_of_tag(sub, after, f_end) {
+            cand = if final { at.to_i64() } else { -2i64 }
+        }
+        if cand != -1i64 {
+            let q_opens = count_quoted_func_opens(sub, at)
+            let f_closes = count_substr(sub, at, f_end)
+            if q_opens <= f_closes {
+                return cand
+            }
+            if fallback < 0i64 {
+                fallback = at.to_i64()
+            }
+        }
+        at = std.bytes.find(sub, at + 1u64, sub.len(), p_end)
+    }
+    if final { fallback } else if fallback >= 0i64 { -2i64 } else { -1i64 }
+}
+
+priv fn find_structural_call_end(buf: [u8], final: bool, close_tag: [u8], open_tag: [u8]) -> Option<u64> {
+    let pos = skip_ws(buf, 0u64)
+    let f_start: [u8] = b"<function="
+    let p_start: [u8] = b"<parameter="
+    let f_end: [u8] = b"</function>"
+    if !slice_starts_with(buf, pos, f_start) {
+        if !final && (pos >= buf.len() || is_prefix_of_tag(buf, pos, f_start)) {
+            return .None
+        }
+        let cpos = std.bytes.find(buf, 0u64, buf.len(), close_tag)
+        return if cpos < buf.len() { .Some(cpos) } else { .None }
+    }
+    let gt = buf.find_byte(pos + f_start.len(), buf.len(), '>')
+    if gt >= buf.len() { return .None }
+    pos = gt + 1u64
+    loop {
+        pos = skip_ws(buf, pos)
+        if slice_starts_with(buf, pos, p_start) {
+            let pgt = buf.find_byte(pos + p_start.len(), buf.len(), '>')
+            if pgt >= buf.len() { return .None }
+            let pname = trim_ws_slice(buf[(pos + p_start.len())..pgt])
+            let pend = find_param_end(buf, pgt + 1u64, final, pname, true, close_tag, open_tag)
+            if pend < 0i64 { return .None }
+            pos = pgt + 1u64 + pend.to_u64() + 12u64
+        } else if slice_starts_with(buf, pos, f_end) {
+            let after_f = skip_ws(buf, pos + f_end.len())
+            if slice_starts_with(buf, after_f, close_tag) {
+                return .Some(after_f)
+            }
+            if !final && (after_f >= buf.len() || is_prefix_of_tag(buf, after_f, close_tag)) {
+                return .None
+            }
+            let cpos = std.bytes.find(buf, pos, buf.len(), close_tag)
+            return if cpos < buf.len() { .Some(cpos) } else { .None }
+        } else if !final && (pos >= buf.len() || is_prefix_of_tag(buf, pos, p_start) || is_prefix_of_tag(buf, pos, f_end)) {
+            return .None
+        } else {
+            let cpos = std.bytes.find(buf, pos, buf.len(), close_tag)
+            return if cpos < buf.len() { .Some(cpos) } else { .None }
+        }
+    }
+}
+
+priv fn emit_clean_text(
+    mut scratch: std.bytes.Bytes,
+    ch: ChannelKind,
+    sl: [u8],
+    emit: (ChannelKind, [u8]) -> (),
+) {
+    if sl.len() == 0u64 { return }
+    if !has_control_marks(sl) {
+        emit(ch, sl)
+        return
+    }
+    scratch.clear()
+    push_unmarked_bytes(mut scratch, sl)
+    if scratch.len() > 0u64 {
+        emit(ch, scratch.view_of())
+    }
+}
+
+pub fn StreamOutputParser.feed(
+    mut p: StreamOutputParser,
+    delta: [u8],
+    emit: (ChannelKind, [u8]) -> (),
+) {
+    if p.pending.len() == 0u64 {
+        let dlen = delta.len()
+        if dlen == 0u64 { return }
+        match p.state {
+            .Reasoning => {
+                if p.by_id {
+                    if delta.find_byte(0u64, dlen, 0xF3u8) >= dlen {
+                        emit(.Reasoning, delta)
+                        return
+                    }
+                } else if delta.find_byte(0u64, dlen, '<') >= dlen
+                    && delta.find_byte(0u64, dlen, 0xF3u8) >= dlen
+                {
+                    emit(.Reasoning, delta)
+                    return
+                }
+            }
+            .Content => {
+                if p.by_id {
+                    if delta.find_byte(0u64, dlen, 0xF3u8) >= dlen {
+                        emit(.Content, delta)
+                        return
+                    }
+                } else if delta.find_byte(0u64, dlen, '<') >= dlen
+                    && delta.find_byte(0u64, dlen, 0xF3u8) >= dlen
+                {
+                    if p.parse_tools { track_code_bytes(mut p, delta) }
+                    emit(.Content, delta)
+                    return
+                }
+            }
+            .ToolCall => ()
+        }
+        p.pending.push_bytes(delta)
+    } else if delta.len() > 0u64 {
+        p.pending.push_bytes(delta)
+    }
+    let think_open_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_THINK_OPEN } else { TAG_THINK_OPEN }
+    let think_close_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_THINK_CLOSE } else { TAG_THINK_CLOSE }
+    let call_open_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_CALL_OPEN } else { TAG_CALL_OPEN }
+    let call_close_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_CALL_CLOSE } else { TAG_CALL_CLOSE }
+
+    loop {
+        let len: u64 = p.pending.len()
+        if len == 0u64 { break }
+        match p.state {
+            .Reasoning => {
+                let pos_close: u64 = std.bytes.find(p.pending, 0u64, len, think_close_tag)
+                let pos_call: u64 = if p.by_id && p.parse_tools {
+                    std.bytes.find(p.pending, 0u64, len, call_open_tag)
+                } else {
+                    len
+                }
+                if pos_call < len && pos_call < pos_close {
+                    if pos_call > 0u64 {
+                        let sl = p.pending.view_range(0u64, pos_call)
+                        emit_clean_text(mut p.scratch, .Reasoning, sl, emit)
+                        p.pending.consume(pos_call)
+                        continue
+                    }
+                    let buf = p.pending.view_of()
+                    let scan: u64 = 0u64
+                    let incomplete: bool = false
+                    while scan < len && slice_starts_with(buf, scan, call_open_tag) {
+                        let c_pos = std.bytes.find(p.pending, scan + call_open_tag.len(), len, call_close_tag)
+                        if c_pos >= len {
+                            incomplete = true
+                            break
+                        }
+                        scan = skip_ws(buf, c_pos + call_close_tag.len())
+                    }
+                    if incomplete || scan >= len { break }
+                    if slice_starts_with(buf, scan, think_close_tag) {
+                        let emit_pos: u64 = 0u64
+                        while emit_pos < scan && slice_starts_with(buf, emit_pos, call_open_tag) {
+                            let body_start = emit_pos + call_open_tag.len()
+                            let c_pos = std.bytes.find(p.pending, body_start, scan, call_close_tag)
+                            if c_pos >= scan { break }
+                            p.call_counter += 1u64
+                            emit(.ToolCallJson, p.pending.view_range(body_start, c_pos))
+                            emit_pos = skip_ws(buf, c_pos + call_close_tag.len())
+                        }
+                        p.pending.consume(scan + think_close_tag.len())
+                        reset_code_tracker(mut p)
+                        p.state = .Content
+                        continue
+                    }
+                    if partial_suffix_len(p.pending, think_close_tag) > 0u64 && (len - scan) < think_close_tag.len() {
+                        break
+                    }
+                    if partial_suffix_len(p.pending, call_open_tag) > 0u64 && (len - scan) < call_open_tag.len() {
+                        break
+                    }
+                    let sl = p.pending.view_range(0u64, scan)
+                    emit_clean_text(mut p.scratch, .Reasoning, sl, emit)
+                    p.pending.consume(scan)
+                    continue
+                }
+                if pos_close < len {
+                    if pos_close > 0u64 {
+                        let sl = p.pending.view_range(0u64, pos_close)
+                        emit_clean_text(mut p.scratch, .Reasoning, sl, emit)
+                    }
+                    p.pending.consume(pos_close + think_close_tag.len())
+                    if !p.by_id && p.pending.len() > 0u64 && p.pending.view_of()[0u64] == '\n' {
+                        p.pending.consume(1u64)
+                    }
+                    reset_code_tracker(mut p)
+                    p.state = .Content
+                } else {
+                    let h1: u64 = partial_suffix_len(p.pending, think_close_tag)
+                    let h2: u64 = if p.by_id && p.parse_tools { partial_suffix_len(p.pending, call_open_tag) } else { 0u64 }
+                    let hold: u64 = max_u64(h1, h2)
+                    let safe: u64 = len - hold
+                    if safe > 0u64 {
+                        let sl = p.pending.view_range(0u64, safe)
+                        emit_clean_text(mut p.scratch, .Reasoning, sl, emit)
+                        p.pending.consume(safe)
+                    }
+                    break
+                }
+            }
+            .Content => {
+                let pos_think: u64 = std.bytes.find(p.pending, 0u64, len, think_open_tag)
+                let pos_call: u64 = if p.parse_tools {
+                    std.bytes.find(p.pending, 0u64, len, call_open_tag)
+                } else {
+                    len
+                }
+                if pos_think < len && pos_think <= pos_call {
+                    if pos_think > 0u64 {
+                        let sl = p.pending.view_range(0u64, pos_think)
+                        if !p.by_id && p.parse_tools { track_code_bytes(mut p, sl) }
+                        emit_clean_text(mut p.scratch, .Content, sl, emit)
+                    }
+                    p.pending.consume(pos_think + think_open_tag.len())
+                    if !p.by_id && p.pending.len() > 0u64 && p.pending.view_of()[0u64] == '\n' {
+                        p.pending.consume(1u64)
+                    }
+                    p.state = .Reasoning
+                } else if pos_call < len {
+                    if p.by_id {
+                        if pos_call > 0u64 {
+                            let sl = p.pending.view_range(0u64, pos_call)
+                            emit_clean_text(mut p.scratch, .Content, sl, emit)
+                        }
+                        p.pending.consume(pos_call + call_open_tag.len())
+                        p.tool_buf.clear()
+                        p.state = .ToolCall
+                    } else {
+                        if pos_call > 0u64 {
+                            let before = p.pending.view_range(0u64, pos_call)
+                            track_code_bytes(mut p, before)
+                            emit_clean_text(mut p.scratch, .Content, before, emit)
+                            p.pending.consume(pos_call)
+                            continue
+                        }
+                        if tracker_in_code(p) {
+                            let tag_sl = p.pending.view_range(0u64, call_open_tag.len())
+                            track_code_bytes(mut p, tag_sl)
+                            emit_clean_text(mut p.scratch, .Content, tag_sl, emit)
+                            p.pending.consume(call_open_tag.len())
+                            continue
+                        }
+                        let after = skip_ws(p.pending.view_of(), call_open_tag.len())
+                        let f_start: [u8] = b"<function="
+                        if after >= len || is_prefix_of_tag(p.pending.view_of(), after, f_start) {
+                            break
+                        }
+                        let looks_like_call: bool = slice_starts_with(p.pending.view_of(), after, f_start)
+                            || p.pending.view_of()[after] == '{'
+                        if !looks_like_call {
+                            let tag_sl = p.pending.view_range(0u64, call_open_tag.len())
+                            track_code_bytes(mut p, tag_sl)
+                            emit_clean_text(mut p.scratch, .Content, tag_sl, emit)
+                            p.pending.consume(call_open_tag.len())
+                            continue
+                        }
+                        p.pending.consume(call_open_tag.len())
+                        p.tool_buf.clear()
+                        p.state = .ToolCall
+                    }
+                } else {
+                    let h1: u64 = partial_suffix_len(p.pending, think_open_tag)
+                    let h2: u64 = if p.parse_tools { partial_suffix_len(p.pending, call_open_tag) } else { 0u64 }
+                    let hold: u64 = max_u64(h1, h2)
+                    let safe: u64 = len - hold
+                    if safe > 0u64 {
+                        let sl = p.pending.view_range(0u64, safe)
+                        if !p.by_id && p.parse_tools { track_code_bytes(mut p, sl) }
+                        emit_clean_text(mut p.scratch, .Content, sl, emit)
+                        p.pending.consume(safe)
+                    }
+                    break
+                }
+            }
+            .ToolCall => {
+                if p.by_id {
+                    let pos: u64 = std.bytes.find(p.pending, 0u64, len, call_close_tag)
+                    if pos < len {
+                        if pos > 0u64 {
+                            p.tool_buf.push_bytes(p.pending.view_range(0u64, pos))
+                        }
+                        p.pending.consume(pos + call_close_tag.len())
+                        p.call_counter += 1u64
+                        emit(.ToolCallJson, p.tool_buf.view_of())
+                        p.tool_buf.clear()
+                        p.state = .Content
+                    } else {
+                        let hold: u64 = partial_suffix_len(p.pending, call_close_tag)
+                        let safe: u64 = len - hold
+                        if safe > 0u64 {
+                            p.tool_buf.push_bytes(p.pending.view_range(0u64, safe))
+                            p.pending.consume(safe)
+                        }
+                        break
+                    }
+                } else {
+                    p.tool_buf.push_bytes(p.pending.view_of())
+                    p.pending.clear()
+                    if find_structural_call_end(p.tool_buf.view_of(), false, call_close_tag, call_open_tag) is .Some(end_pos) {
+                        let after_close = end_pos + call_close_tag.len()
+                        let tail_len = p.tool_buf.len() - after_close
+                        if tail_len > 0u64 {
+                            p.pending.push_bytes(p.tool_buf.view_range(after_close, p.tool_buf.len()))
+                        }
+                        p.call_counter += 1u64
+                        emit(.ToolCallJson, p.tool_buf.view_range(0u64, end_pos))
+                        p.tool_buf.clear()
+                        p.state = .Content
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn StreamOutputParser.finish(mut p: StreamOutputParser, emit: (ChannelKind, [u8]) -> ()) {
+    let call_open_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_CALL_OPEN } else { TAG_CALL_OPEN }
+    let call_close_tag: [u8] = if p.by_id { strata_blood.engine.CTRL_MARK_CALL_CLOSE } else { TAG_CALL_CLOSE }
+    let rem: u64 = p.pending.len()
+    match p.state {
+        .Reasoning => {
+            if rem > 0u64 {
+                if p.by_id && p.parse_tools && slice_starts_with(p.pending.view_of(), 0u64, call_open_tag) {
+                    let buf = p.pending.view_of()
+                    let scan: u64 = 0u64
+                    let ok_all: bool = true
+                    while scan < rem && slice_starts_with(buf, scan, call_open_tag) {
+                        let c_pos = std.bytes.find(p.pending, scan + call_open_tag.len(), rem, call_close_tag)
+                        if c_pos >= rem {
+                            ok_all = false
+                            break
+                        }
+                        scan = skip_ws(buf, c_pos + call_close_tag.len())
+                    }
+                    if ok_all && scan == rem {
+                        let emit_pos: u64 = 0u64
+                        while emit_pos < rem && slice_starts_with(buf, emit_pos, call_open_tag) {
+                            let body_start = emit_pos + call_open_tag.len()
+                            let c_pos = std.bytes.find(p.pending, body_start, rem, call_close_tag)
+                            if c_pos >= rem { break }
+                            p.call_counter += 1u64
+                            emit(.ToolCallJson, p.pending.view_range(body_start, c_pos))
+                            emit_pos = skip_ws(buf, c_pos + call_close_tag.len())
+                        }
+                        p.pending.clear()
+                        return
+                    }
+                }
+                emit_clean_text(mut p.scratch, .Reasoning, p.pending.view_of(), emit)
+            }
+        }
+        .Content => {
+            if rem > 0u64 {
+                emit_clean_text(mut p.scratch, .Content, p.pending.view_of(), emit)
+            }
+        }
+        .ToolCall => {
+            if rem > 0u64 {
+                p.tool_buf.push_bytes(p.pending.view_of())
+                p.pending.clear()
+            }
+            if !p.by_id && p.tool_buf.len() > 0u64 {
+                if find_structural_call_end(p.tool_buf.view_of(), true, call_close_tag, call_open_tag) is .Some(end_pos) {
+                    let after_close = end_pos + call_close_tag.len()
+                    let tail_len = p.tool_buf.len() - after_close
+                    p.call_counter += 1u64
+                    emit(.ToolCallJson, p.tool_buf.view_range(0u64, end_pos))
+                    if tail_len > 0u64 {
+                        let tail = p.tool_buf.view_range(after_close, p.tool_buf.len())
+                        emit_clean_text(mut p.scratch, .Content, tail, emit)
+                    }
+                    p.tool_buf.clear()
+                    p.state = .Content
+                    return
+                }
+            }
+            if p.tool_buf.len() > 0u64 {
+                emit_clean_text(mut p.scratch, .Content, p.tool_buf.view_of(), emit)
+            }
+            p.tool_buf.clear()
+            p.state = .Content
+        }
+    }
+    p.pending.clear()
+}
+
+pub struct ParsedToolCall {
+    pub name: str
+    pub arguments_json: str
+}
+
+@derive(Copy, Eq)
+pub enum ParamSchemaKind {
+    StringOnly
+    StringOrNull
+    NonString
+    Unknown
+}
+
+pub fn classify_param_schema(params_json: str, param_name: [u8]) -> ParamSchemaKind {
+    if params_json.is_empty() { return .Unknown }
+    let pname_str = std.text.from_utf8_lossy(param_name)
+    try {
+        let root = std.json.Cursor.new(params_json)
+        if !(root.kind()? is .Object) { return .Unknown }
+        let .Some(props) = root.opt_field("properties")? else { return .Unknown }
+        if !(props.kind()? is .Object) { return .Unknown }
+        let .Some(ps) = props.opt_field(pname_str)? else { return .Unknown }
+        classify_schema_cursor(ps)?
+    } catch {
+        std.json.Bad { .. } => .Unknown
+    }
+}
+
+priv fn classify_schema_cursor(ps: std.json.Cursor) -> ParamSchemaKind fails { std.json.Bad } {
+    if !(ps.kind()? is .Object) { return .Unknown }
+    if ps.opt_field("enum")? is .Some(ec) {
+        if ec.kind()? is .Array {
+            let cur = ec
+            let any_item = false
+            let all_str = true
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                any_item = true
+                if !(item.kind()? is .Str) { all_str = false; break }
+            }
+            if any_item {
+                return if all_str { .StringOnly } else { .NonString }
+            }
+        }
+    }
+    if ps.opt_field("type")? is .Some(tc) {
+        match tc.kind()? {
+            .Str => {
+                let ts = tc.as_str()?
+                if ts == "string" { return .StringOnly }
+                return .NonString
+            }
+            .Array => {
+                let cur = tc
+                let has_str = false
+                let has_null = false
+                loop {
+                    let .Some(item) = cur.next_elem()? else { break }
+                    if item.kind()? is .Str {
+                        let ts = item.as_str()?
+                        if ts == "string" { has_str = true }
+                        if ts == "null" { has_null = true }
+                    }
+                }
+                if has_str {
+                    return if has_null { .StringOrNull } else { .StringOnly }
+                }
+                return .NonString
+            }
+            _ => ()
+        }
+    }
+    let union_opt: Option<std.json.Cursor> = match ps.opt_field("anyOf")? {
+        .Some(u) => .Some(u)
+        .None => ps.opt_field("oneOf")?
+    }
+    if union_opt is .Some(uc) && uc.kind()? is .Array {
+        let cur = uc
+        let has_str = false
+        let has_null = false
+        let has_other = false
+        loop {
+            let .Some(b) = cur.next_elem()? else { break }
+            if b.kind()? is .Object {
+                if b.opt_str("type")? is .Some(bt) {
+                    if bt == "string" { has_str = true }
+                    else if bt == "null" { has_null = true }
+                    else { has_other = true }
+                } else {
+                    has_other = true
+                }
+            }
+        }
+        if has_str && !has_other {
+            return if has_null { .StringOrNull } else { .StringOnly }
+        }
+    }
+    .Unknown
+}
+
+pub fn is_valid_complete_json(trimmed: [u8]) -> bool {
+    if trimmed.len() == 0u64 { return false }
+    try {
+        let cur = std.json.Cursor.new(trimmed)
+        let raw = cur.raw()?
+        raw.len() == trimmed.len()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+pub fn push_encoded_param_value(mut out: std.bytes.Bytes, raw_val: [u8], kind: ParamSchemaKind) {
+    let val_str = unmark_str(raw_val)
+    match kind {
+        .StringOnly => {
+            std.json.push_str(mut out, val_str)
+        }
+        .StringOrNull => {
+            let vb: [u8] = val_str
+            let tr = trim_ws_slice(vb)
+            if tr.eq(b"null") {
+                out.push_bytes(b"null")
+            } else {
+                std.json.push_str(mut out, val_str)
+            }
+        }
+        .NonString | .Unknown => {
+            let vb: [u8] = val_str
+            let tr = trim_ws_slice(vb)
+            if is_valid_complete_json(tr) {
+                let first = tr[0u64]
+                if (kind is .Unknown) && first == '"' {
+                    std.json.push_str(mut out, val_str)
+                } else {
+                    out.push_bytes(tr)
+                }
+            } else {
+                std.json.push_str(mut out, val_str)
+            }
+        }
+    }
+}
+
+pub fn find_tool_schema_json(schemas: [ToolDef], name: str) -> str {
+    for t in schemas {
+        if t.name == name {
+            return t.parameters_json.clone()
+        }
+    }
+    ""
+}
+
+pub fn is_valid_func_name(name: [u8]) -> bool {
+    if name.len() == 0u64 || name.len() > 256u64 { return false }
+    for i in 0u64..name.len() {
+        let c = name[i]
+        if c == '<' || c == '>' || is_ascii_ws(c) || c < 0x20u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_qwen_xml_tool_call(raw: [u8], schemas: [ToolDef]) -> Option<ParsedToolCall> {
+    let body = trim_ws_slice(raw)
+    let f_start: [u8] = b"<function="
+    let p_start: [u8] = b"<parameter="
+    let f_end: [u8] = b"</function>"
+    if !slice_starts_with(body, 0u64, f_start) { return .None }
+    let gt = body.find_byte(f_start.len(), body.len(), '>')
+    if gt >= body.len() { return .None }
+    let name_bytes = trim_ws_slice(body[f_start.len()..gt])
+    if !is_valid_func_name(name_bytes) { return .None }
+    let name = unmark_str(name_bytes)
+    let params_schema = find_tool_schema_json(schemas, name)
+
+    let work = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    work.push_bytes(body)
+    work.push_bytes(b"\n</tool_call>")
+    let wbuf = work.view_of()
+    let body_end = body.len()
+
+    let args_out = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    args_out.push_byte('{')
+    let first_arg = true
+    let pos: u64 = gt + 1u64
+    let saw_func_close = false
+
+    loop {
+        pos = skip_ws(wbuf, pos)
+        if pos >= body_end { break }
+        if slice_starts_with(wbuf, pos, f_end) {
+            saw_func_close = true
+            break
+        }
+        if !slice_starts_with(wbuf, pos, p_start) {
+            return .None
+        }
+        let pgt = wbuf.find_byte(pos + p_start.len(), body_end, '>')
+        if pgt >= body_end { return .None }
+        let pname_raw = wbuf[(pos + p_start.len())..pgt]
+        let pname_trimmed = trim_ws_slice(pname_raw)
+        if pname_trimmed.len() == 0u64 { return .None }
+        let kind = classify_param_schema(params_schema, pname_trimmed)
+        let allow_reopen: bool = match kind {
+            .StringOnly | .StringOrNull | .Unknown => true
+            .NonString => false
+        }
+        let val_start = pgt + 1u64
+        let rel_end = find_param_end(wbuf, val_start, true, pname_trimmed, allow_reopen, TAG_CALL_CLOSE, TAG_CALL_OPEN)
+        if rel_end < 0i64 { return .None }
+        let val_end = val_start + rel_end.to_u64()
+        if val_end > body_end { return .None }
+
+        let vs = val_start
+        let ve = val_end
+        if vs < ve && wbuf[vs] == '\n' { vs += 1u64 }
+        if vs < ve && wbuf[ve - 1u64] == '\n' { ve -= 1u64 }
+
+        if !first_arg { args_out.push_byte(',') }
+        first_arg = false
+        let pname_str = unmark_str(pname_trimmed)
+        std.json.push_str(mut args_out, pname_str)
+        args_out.push_byte(':')
+        push_encoded_param_value(mut args_out, wbuf[vs..ve], kind)
+
+        pos = val_end + 12u64
+    }
+
+    if !saw_func_close { return .None }
+    args_out.push_byte('}')
+    let args_str = args_out.to_str() ?? "{}"
+    .Some(ParsedToolCall { name, arguments_json: args_str })
+}
+
+priv fn parse_json_object_tool_call(raw: [u8]) -> Option<ParsedToolCall> {
+    let body = trim_ws_slice(raw)
+    if body.len() == 0u64 || body[0u64] != '{' { return .None }
+    let clean = unmark_str(body)
+    let cur = std.json.Cursor.new(clean)
+    let .Ok(name) = (try { cur.field("name")?.as_str()? }) else { return .None }
+    let nb: [u8] = name
+    if !is_valid_func_name(nb) { return .None }
+    let args_json: str = match try cur.opt_field("arguments") {
+        .Ok(.Some(ac)) => {
+            match try ac.kind() {
+                .Ok(.Str) => {
+                    let s = (try ac.as_str()).ok() ?? "{}"
+                    let sb: [u8] = s
+                    let tr = trim_ws_slice(sb)
+                    if tr.len() == 0u64 {
+                        "{}"
+                    } else if tr[0u64] == '{' && is_valid_complete_json(tr) {
+                        std.text.from_utf8_lossy(tr)
+                    } else {
+                        return .None
+                    }
+                }
+                .Ok(.Object) => {
+                    let raw_args = (try ac.raw()).ok() ?? b"{}"
+                    std.text.from_utf8_slice(raw_args) ?? "{}"
+                }
+                .Ok(.Null) => "{}"
+                _ => return .None
+            }
+        }
+        .Ok(.None) => "{}"
+        .Err(_) => return .None
+    }
+    .Some(ParsedToolCall { name, arguments_json: args_json })
+}
+
+pub fn parse_tool_call(raw: [u8], schemas: [ToolDef]) -> Option<ParsedToolCall> {
+    let trimmed = trim_ws_slice(raw)
+    if trimmed.len() == 0u64 { return .None }
+    if slice_starts_with(trimmed, 0u64, b"<function=") {
+        return parse_qwen_xml_tool_call(trimmed, schemas)
+    }
+    if trimmed[0u64] == '{' {
+        return parse_json_object_tool_call(trimmed)
+    }
+    .None
+}

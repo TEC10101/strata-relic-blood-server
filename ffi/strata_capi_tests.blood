@@ -1,0 +1,71 @@
+namespace strata_blood.ffi
+
+test "capi repr(C) struct sizes match MSVC strata_capi.h ABI v1 byte-for-byte" {
+    assert(std.mem.size_of<StrataTokenizerInfoRaw>() == 104u64)
+    assert(std.mem.size_of<StrataEngineInfoRaw>() == 280u64)
+    assert(std.mem.size_of<StrataLogitBiasRaw>() == 8u64)
+    assert(std.mem.size_of<StrataTokenLogprobRaw>() == 176u64)
+    assert(std.mem.size_of<StrataGenRequestRaw>() == 144u64)
+    assert(std.mem.size_of<StrataGenResultRaw>() == 424u64)
+    assert(std.mem.size_of<StrataVramResultRaw>() == 320u64)
+    assert(std.mem.size_of<StrataSlotResultRaw>() == 288u64)
+    assert(std.mem.size_of<StrataHwSampleRaw>() == 400u64)
+}
+
+test "utf8 carry holds incomplete multibyte sequences across token boundaries" {
+    let carry = std.bytes.Bytes.with_capacity(32u64)
+    // First 2 bytes of 🚀 (F0 9F 9A 80)
+    carry.push_bytes([0x41u8, 0xF0u8, 0x9Fu8])
+    let s1 = drain_complete_utf8(mut carry)
+    assert(s1 == "A")
+    assert(carry.len() == 2u64)
+    // Remaining 2 bytes + "!"
+    carry.push_bytes([0x9Au8, 0x80u8, 0x21u8])
+    let s2 = drain_complete_utf8(mut carry)
+    assert(s2 == "🚀!")
+    assert(carry.len() == 0u64)
+}
+
+test "grammar session allows compact and reordered JSON and blocks special tokens" {
+    provide { strata_blood.engine.BgGrammarSys } {
+        let offsets: Vec<u32> = Vec.with_capacity<u32>(259u64)
+        let data = std.bytes.Bytes.with_capacity(300u64)
+        offsets.push(0u32)
+        for b in 0u64..256u64 {
+            data.push_byte(b.to_u8())
+            offsets.push(data.len().to_u32())
+        }
+        data.push_str("<|im_end|>")
+        offsets.push(data.len().to_u32())
+        data.push_str("<|im_start|>")
+        offsets.push(data.len().to_u32())
+
+        let stops: [u32; 1] = [256u32]
+        let specials: [u32; 1] = [257u32]
+        let vh = strata_blood.engine.BgGrammarSys.vocab_new_ex(offsets, data, stops, specials, 258u32, 0u32, 0u32)
+        assert(vh != 0u64)
+        defer strata_blood.engine.free_grammar_vocab(vh)
+
+        let schema = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"engine\":{\"type\":\"string\"}},\"required\":[\"ok\",\"engine\"]}"
+        let .Some(gs) = strata_blood.engine.GrammarSession.compile(vh, .JsonSchema { schema_json: schema }) else {
+            assert(false)
+            return
+        }
+        defer gs.close()
+
+        let mask = Vec.filled<u32>(gs.mask_words.to_u64(), 0u32)
+        // Compact JSON with reordered keys: {"engine":"strata-blood","ok":true}
+        let sample: [u8] = b"{\"engine\":\"strata-blood\",\"ok\":true}"
+        for i in 0u64..sample.len() {
+            assert(gs.fill_bitmask(mut mask))
+            let tid = sample[i].to_u64()
+            assert(((mask[tid >> 5u64] >> (tid & 31u64).to_u32()) & 1u32) == 1u32)
+            // Special token 257 (<|im_start|>) must never be allowed even inside JSON strings
+            assert(((mask[257u64 >> 5u64] >> (257u64 & 31u64).to_u32()) & 1u32) == 0u32)
+            assert(gs.accept_token(tid.to_i32()))
+        }
+        // After complete object, stop token 256 (<|im_end|>) must be allowed
+        assert(gs.fill_bitmask(mut mask))
+        assert(((mask[256u64 >> 5u64] >> (256u64 & 31u64).to_u32()) & 1u32) == 1u32)
+    }
+}

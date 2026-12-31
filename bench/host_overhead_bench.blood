@@ -1,0 +1,128 @@
+namespace strata_blood.bench
+
+/// ABBA loopback SSE host-overhead benchmark measuring steady-state output-parser +
+/// SSE serialization latency, heap allocation delta, and RSS.
+pub fn run_loopback_sse_abba(rounds: u64, tokens_per_req: u64) needs {
+    std.sys.Stdio,
+    strata_blood.ffi.StrataDlSys,
+} fails { std.sys.IoError } {
+    let schedule = std.perf.stats.build_abba_schedule(2u64, rounds)
+    let openai_samples: Vec<u64> = Vec.with_capacity<u64>(rounds * 2u64)
+    let anth_samples: Vec<u64> = Vec.with_capacity<u64>(rounds * 2u64)
+
+    let sse_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let prefix = strata_blood.server.build_openai_chunk_prefix(
+        b"chatcmpl-1",
+        1700000000u64,
+        b"Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
+    )
+    let pview = prefix.view_of()
+    let popts = strata_blood.chat.ParserOpts { start_in_reasoning: true, parse_tools: true, by_id: true }
+    let parser = strata_blood.chat.StreamOutputParser.new(popts)
+
+    // Warmup
+    for _ in 0u64..8u64 {
+        sse_buf.clear()
+        strata_blood.server.write_openai_chat_sse_delta_prefixed(mut sse_buf, pview, false, b"token ", b"", b"")
+    }
+
+    let allocs_before = std.perf.heap_allocs()
+    for slot in schedule {
+        let t0 = std.perf.now_ns()
+        parser.reset(popts)
+        for t in 0u64..tokens_per_req {
+            sse_buf.clear()
+            let tok: [u8] = if t == 4u64 { strata_blood.engine.CTRL_MARK_THINK_CLOSE } else { b"hello " }
+            if slot.index == 0u64 {
+                parser.feed(tok) { ch, sl =>
+                    match ch {
+                        .Reasoning => strata_blood.server.write_openai_chat_sse_delta_prefixed(mut sse_buf, pview, false, b"", sl, b"")
+                        .Content => strata_blood.server.write_openai_chat_sse_delta_prefixed(mut sse_buf, pview, false, sl, b"", b"")
+                        .ToolCallJson => ()
+                    }
+                }
+            } else {
+                parser.feed(tok) { ch, sl =>
+                    match ch {
+                        .Reasoning => strata_blood.server.write_anthropic_sse_delta(mut sse_buf, 0u64, b"thinking_delta", b"thinking", sl)
+                        .Content => strata_blood.server.write_anthropic_sse_delta(mut sse_buf, 1u64, b"text_delta", b"text", sl)
+                        .ToolCallJson => ()
+                    }
+                }
+            }
+        }
+        let dt_ns = std.perf.now_ns() - t0
+        let per_tok_ns: u64 = if tokens_per_req > 0u64 { dt_ns / tokens_per_req } else { dt_ns }
+        if slot.index == 0u64 {
+            openai_samples.push(per_tok_ns)
+        } else {
+            anth_samples.push(per_tok_ns)
+        }
+    }
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let rss_kib: u64 = strata_blood.ffi.query_process_rss_bytes() / 1024u64
+
+    let oa_med: f64 = match std.perf.stats.summarize_spread_ns(openai_samples) {
+        .Some(s) => s.median
+        .None => 0.0
+    }
+    let an_med: f64 = match std.perf.stats.summarize_spread_ns(anth_samples) {
+        .Some(s) => s.median
+        .None => 0.0
+    }
+    std.sys.Stdio.write_out("[bench-loopback] abba_rounds=$rounds tokens_per_req=$tokens_per_req openai_sse_ns_per_tok=$oa_med anthropic_sse_ns_per_tok=$an_med steady_heap_allocs=$allocs_delta rss_kib=$rss_kib\n")?
+}
+
+pub fn bench_openai_sse_frame_prefixed(mut b: std.perf.Bencher) -> u64 {
+    let prefix = strata_blood.server.build_openai_chunk_prefix(
+        b"chatcmpl-bench",
+        1700000000u64,
+        b"Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
+    )
+    let pview = prefix.view_of()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let total: u64 = 0u64
+    while b.step() {
+        out.clear()
+        strata_blood.server.write_openai_chat_sse_delta_prefixed(mut out, pview, false, b" token", b"", b"")
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+pub fn bench_anthropic_sse_frame(mut b: std.perf.Bencher) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let total: u64 = 0u64
+    while b.step() {
+        out.clear()
+        strata_blood.server.write_anthropic_sse_delta(mut out, 0u64, b"text_delta", b"text", b" token")
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+pub fn bench_parser_qwen4_by_id(mut b: std.perf.Bencher) -> u64 {
+    let p = strata_blood.chat.StreamOutputParser.new(strata_blood.chat.ParserOpts {
+        start_in_reasoning: false,
+        parse_tools: true,
+        by_id: true,
+    })
+    let total: u64 = 0u64
+    while b.step() {
+        p.feed(b"Hello world, streaming token delta.") { _, sl =>
+            total = total.wrapping_add(sl.len())
+        }
+    }
+    total
+}
+
+pub fn bench_stop_matcher_active(mut b: std.perf.Bencher) -> u64 {
+    let sm = strata_blood.chat.StopMatcher.new(["<|im_end|>", "\nUser:", "STOP_HERE", "###"])
+    let total: u64 = 0u64
+    while b.step() {
+        let _ = sm.push(b"Hello world, streaming token delta.") { sl =>
+            total = total.wrapping_add(sl.len())
+        }
+    }
+    total
+}

@@ -1,0 +1,1825 @@
+namespace strata_blood.ffi
+
+pub const STRATA_CAPI_ABI_VERSION: u32 = 1u32
+pub const STRATA_LOGPROB_MAX_TOP: u64 = 20u64
+pub const STRATA_MAX_WINDOW_TOKS: u64 = 64u64
+
+// Status codes
+pub const STRATA_OK: i32 = 0i32
+pub const STRATA_ERR_INVALID_ARG: i32 = -1i32
+pub const STRATA_ERR_IO: i32 = -2i32
+pub const STRATA_ERR_UNSUPPORTED: i32 = -3i32
+pub const STRATA_ERR_REFUSED: i32 = -4i32
+pub const STRATA_ERR_CANCELLED: i32 = -5i32
+pub const STRATA_ERR_OOM: i32 = -6i32
+pub const STRATA_ERR_BUFFER_TOO_SMALL: i32 = -7i32
+pub const STRATA_ERR_INTERNAL: i32 = -8i32
+pub const STRATA_ERR_TIMEOUT: i32 = -9i32
+pub const STRATA_ERR_BUSY: i32 = -10i32
+
+// Flags
+pub const STRATA_TOK_PARSE_SPECIAL: u32 = 1u32
+pub const STRATA_GEN_CKPT: u32 = 1u32
+pub const STRATA_GEN_PREFILL_ONLY: u32 = 2u32
+pub const STRATA_GEN_MASK: u32 = 4u32
+pub const STRATA_GEN_CVEC: u32 = 8u32
+
+// EngineInfo capability flags
+pub const STRATA_INFO_LOGIT_BIAS: u32 = 1u32
+pub const STRATA_INFO_STOP: u32 = 2u32
+pub const STRATA_INFO_HOLD: u32 = 4u32
+pub const STRATA_INFO_TOKEN_MASK: u32 = 8u32
+pub const STRATA_INFO_VRAM_ELASTIC: u32 = 16u32
+
+// Finish codes
+pub const STRATA_FINISH_STOP: i32 = 0i32
+pub const STRATA_FINISH_LENGTH: i32 = 1i32
+pub const STRATA_FINISH_CANCEL: i32 = 2i32
+pub const STRATA_FINISH_HOLD: i32 = 3i32
+pub const STRATA_FINISH_NONFINITE: i32 = 4i32
+pub const STRATA_FINISH_ERROR: i32 = 5i32
+
+// Poll codes from c_src/strata_dl.c
+priv const POLL_PENDING: i32 = 0i32
+priv const POLL_TOKENS: i32 = 1i32
+priv const POLL_DONE: i32 = 2i32
+priv const POLL_NEED_MASK: i32 = 3i32
+
+@derive(Copy)
+@repr(C)
+pub struct U64Cell {
+    pub value: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct F64Cell {
+    pub value: f64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct I32Cell {
+    pub value: i32
+}
+
+/// Byte-exact mirror of `StrataTokenizerInfo` (104 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataTokenizerInfoRaw {
+    pub struct_size: u32
+    pub vocab_size: u32
+    pub eos_id: i32
+    pub pad_id: i32
+    pub bos_id: i32
+    pub im_start_id: i32
+    pub im_end_id: i32
+    pub think_open_id: i32
+    pub think_close_id: i32
+    pub tool_call_open_id: i32
+    pub tool_call_close_id: i32
+    pub tool_response_open_id: i32
+    pub tool_response_close_id: i32
+    pub ignore_merges: u32
+    pub add_bos_token: u32
+    pub has_chat_template: u32
+    pub control_token_count: u32
+    pub user_defined_token_count: u32
+    pub pre: [u8; 32]
+}
+
+/// Byte-exact mirror of `StrataEngineInfo` (280 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataEngineInfoRaw {
+    pub struct_size: u32
+    pub flags: u32
+    pub max_context: i64
+    pub kv_resident: i64
+    pub expert_slots: i64
+    pub experts_total: i64
+    pub expert_cache_mib: i64
+    pub expert_slots_primary: i64
+    pub expert_cache_primary_mib: i64
+    pub vram_free_mib: i64
+    pub arena_mib: i64
+    pub conversation_cache_mib: i64
+    pub prefill_cap: i64
+    pub stream_all_min: i64
+    pub spec: i32
+    pub mtp_max_t: i32
+    pub lookup: i32
+    pub pool_workers: i32
+    pub conversation_cache_slots: i32
+    pub prefill_stages: i32
+    pub batch_slots: i32
+    pub reserved0: i32
+    pub pcie_frac: f64
+    pub spec_min_p: f64
+    pub kv_format: [u8; 32]
+    pub drafter_kind: [u8; 32]
+    pub engine_version: [u8; 64]
+}
+
+/// Byte-exact mirror of `StrataLogitBias` (8 bytes) in `strata_capi.h`.
+@derive(Copy)
+@repr(C)
+pub struct StrataLogitBiasRaw {
+    pub token_id: i32
+    pub bias: f32
+}
+
+/// Byte-exact mirror of `StrataTokenLogprob` (176 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataTokenLogprobRaw {
+    pub token_id: i32
+    pub logprob: f32
+    pub n_top: i32
+    pub reserved0: i32
+    pub top_ids: [i32; 20]
+    pub top_logprobs: [f32; 20]
+}
+
+/// Byte-exact mirror of `StrataGenRequest` (144 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataGenRequestRaw {
+    pub struct_size: u32
+    pub flags: u32
+    pub prompt_tokens: u64
+    pub prompt_len: i64
+    pub max_new: i32
+    pub top_k: i32
+    pub temperature: f32
+    pub top_p: f32
+    pub min_p: f32
+    pub penalty_repeat: f32
+    pub penalty_freq: f32
+    pub penalty_present: f32
+    pub penalty_last_n: i32
+    pub logprobs: i32
+    pub pen_from: i64
+    pub seed: u64
+    pub pin_prefix: i64
+    pub hold_tokens: i64
+    pub hold_token_id: i32
+    pub n_biases: i32
+    pub biases: u64
+    pub n_allowed: i32
+    pub reserved0: i32
+    pub allowed_tokens: u64
+    pub draft_override: u64
+    pub cancel_flag: u64
+}
+
+/// Byte-exact mirror of `StrataGenResult` (424 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataGenResultRaw {
+    pub struct_size: u32
+    pub finish_code: i32
+    pub produced_n: i64
+    pub prompt_n: i64
+    pub reused_n: i64
+    pub prompt_read_n: i64
+    pub prompt_ms: f64
+    pub decode_ms: f64
+    pub draft_accepted: i64
+    pub draft_offered: i64
+    pub expert_hits: i64
+    pub expert_lookups: i64
+    pub ram_reads: i64
+    pub file_reads: i64
+    pub file_read_mb: f64
+    pub offloaded: i64
+    pub chunk: i64
+    pub experts_streamed: i64
+    pub finish_reason: [u8; 32]
+    pub error_msg: [u8; 256]
+}
+
+/// Byte-exact mirror of `StrataVramResult` (320 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataVramResultRaw {
+    pub struct_size: u32
+    pub ok: i32
+    pub reserve_mib: i64
+    pub expert_slots: i64
+    pub expert_slots_full: i64
+    pub expert_cache_mib: i64
+    pub expert_cache_full_mib: i64
+    pub vram_free_mib: i64
+    pub prompt_chunk: i64
+    pub error_msg: [u8; 256]
+}
+
+/// Byte-exact mirror of `StrataSlotResult` (288 bytes) in `strata_capi.h`.
+@repr(C)
+pub struct StrataSlotResultRaw {
+    pub struct_size: u32
+    pub ok: i32
+    pub tokens: i64
+    pub bytes: i64
+    pub elapsed_ms: f64
+    pub error_msg: [u8; 256]
+}
+
+/// Byte-exact mirror of `StrataHwSample` (400 bytes) in `c_src/strata_dl.c`.
+@repr(C)
+pub struct StrataHwSampleRaw {
+    pub gpu_ok: u32
+    pub gpu_index: u32
+    pub gpu_util: u32
+    pub gpu_temp: u32
+    pub gpu_power_mw: u32
+    pub gpu_power_lim_mw: u32
+    pub gpu_sm_clock: u32
+    pub gpu_mem_clock: u32
+    pub pcie_gen: u32
+    pub pcie_gen_max: u32
+    pub pcie_width: u32
+    pub pcie_width_max: u32
+    pub pcie_rx_kb: u32
+    pub pcie_tx_kb: u32
+    pub cuda_ver_raw: u32
+    pub cpu_pct_x10: u32
+    pub cpu_threads: u32
+    pub disk_read_kb_s: u32
+    pub disk_write_kb_s: u32
+    pub reserved0: u32
+    pub gpu_mem_used: u64
+    pub gpu_mem_total: u64
+    pub ram_used: u64
+    pub ram_total: u64
+    pub gpu_name: [u8; 96]
+    pub gpu_bus: [u8; 32]
+    pub driver_ver: [u8; 64]
+    pub cpu_name: [u8; 96]
+}
+
+pub fn empty_tok_info() -> StrataTokenizerInfoRaw {
+    StrataTokenizerInfoRaw {
+        struct_size: std.mem.size_of<StrataTokenizerInfoRaw>().to_u32(),
+        vocab_size: 0u32,
+        eos_id: -1i32,
+        pad_id: -1i32,
+        bos_id: -1i32,
+        im_start_id: -1i32,
+        im_end_id: -1i32,
+        think_open_id: -1i32,
+        think_close_id: -1i32,
+        tool_call_open_id: -1i32,
+        tool_call_close_id: -1i32,
+        tool_response_open_id: -1i32,
+        tool_response_close_id: -1i32,
+        ignore_merges: 0u32,
+        add_bos_token: 0u32,
+        has_chat_template: 0u32,
+        control_token_count: 0u32,
+        user_defined_token_count: 0u32,
+        pre: [0u8; 32],
+    }
+}
+
+pub fn empty_engine_info() -> StrataEngineInfoRaw {
+    StrataEngineInfoRaw {
+        struct_size: std.mem.size_of<StrataEngineInfoRaw>().to_u32(),
+        flags: 0u32,
+        max_context: 0i64,
+        kv_resident: 0i64,
+        expert_slots: 0i64,
+        experts_total: 0i64,
+        expert_cache_mib: 0i64,
+        expert_slots_primary: 0i64,
+        expert_cache_primary_mib: 0i64,
+        vram_free_mib: 0i64,
+        arena_mib: 0i64,
+        conversation_cache_mib: 0i64,
+        prefill_cap: 0i64,
+        stream_all_min: 0i64,
+        spec: 0i32,
+        mtp_max_t: 0i32,
+        lookup: 0i32,
+        pool_workers: 0i32,
+        conversation_cache_slots: 0i32,
+        prefill_stages: 0i32,
+        batch_slots: 1i32,
+        reserved0: 0i32,
+        pcie_frac: 0.0,
+        spec_min_p: 0.0,
+        kv_format: [0u8; 32],
+        drafter_kind: [0u8; 32],
+        engine_version: [0u8; 64],
+    }
+}
+
+pub fn empty_logprob() -> StrataTokenLogprobRaw {
+    StrataTokenLogprobRaw {
+        token_id: -1i32,
+        logprob: 0.0f32,
+        n_top: 0i32,
+        reserved0: 0i32,
+        top_ids: [0i32; 20],
+        top_logprobs: [0.0f32; 20],
+    }
+}
+
+pub fn empty_gen_request() -> StrataGenRequestRaw {
+    StrataGenRequestRaw {
+        struct_size: std.mem.size_of<StrataGenRequestRaw>().to_u32(),
+        flags: STRATA_GEN_CKPT,
+        prompt_tokens: 0u64,
+        prompt_len: 0i64,
+        max_new: 512i32,
+        top_k: 20i32,
+        temperature: 1.0f32,
+        top_p: 0.95f32,
+        min_p: 0.0f32,
+        penalty_repeat: 1.0f32,
+        penalty_freq: 0.0f32,
+        penalty_present: 0.0f32,
+        penalty_last_n: 0i32,
+        logprobs: -1i32,
+        pen_from: -1i64,
+        seed: 0u64,
+        pin_prefix: 0i64,
+        hold_tokens: 0i64,
+        hold_token_id: -1i32,
+        n_biases: 0i32,
+        biases: 0u64,
+        n_allowed: 0i32,
+        reserved0: 0i32,
+        allowed_tokens: 0u64,
+        draft_override: 0u64,
+        cancel_flag: 0u64,
+    }
+}
+
+pub fn empty_gen_result() -> StrataGenResultRaw {
+    StrataGenResultRaw {
+        struct_size: std.mem.size_of<StrataGenResultRaw>().to_u32(),
+        finish_code: 0i32,
+        produced_n: 0i64,
+        prompt_n: 0i64,
+        reused_n: 0i64,
+        prompt_read_n: 0i64,
+        prompt_ms: 0.0,
+        decode_ms: 0.0,
+        draft_accepted: 0i64,
+        draft_offered: 0i64,
+        expert_hits: 0i64,
+        expert_lookups: 0i64,
+        ram_reads: 0i64,
+        file_reads: 0i64,
+        file_read_mb: 0.0,
+        offloaded: 0i64,
+        chunk: 0i64,
+        experts_streamed: 0i64,
+        finish_reason: [0u8; 32],
+        error_msg: [0u8; 256],
+    }
+}
+
+pub fn empty_vram_result() -> StrataVramResultRaw {
+    StrataVramResultRaw {
+        struct_size: std.mem.size_of<StrataVramResultRaw>().to_u32(),
+        ok: 0i32,
+        reserve_mib: 0i64,
+        expert_slots: 0i64,
+        expert_slots_full: 0i64,
+        expert_cache_mib: 0i64,
+        expert_cache_full_mib: 0i64,
+        vram_free_mib: 0i64,
+        prompt_chunk: 0i64,
+        error_msg: [0u8; 256],
+    }
+}
+
+pub fn empty_slot_result() -> StrataSlotResultRaw {
+    StrataSlotResultRaw {
+        struct_size: std.mem.size_of<StrataSlotResultRaw>().to_u32(),
+        ok: 0i32,
+        tokens: 0i64,
+        bytes: 0i64,
+        elapsed_ms: 0.0,
+        error_msg: [0u8; 256],
+    }
+}
+
+pub fn empty_hw_sample_raw() -> StrataHwSampleRaw {
+    StrataHwSampleRaw {
+        gpu_ok: 0u32,
+        gpu_index: 0u32,
+        gpu_util: 0u32,
+        gpu_temp: 0u32,
+        gpu_power_mw: 0u32,
+        gpu_power_lim_mw: 0u32,
+        gpu_sm_clock: 0u32,
+        gpu_mem_clock: 0u32,
+        pcie_gen: 0u32,
+        pcie_gen_max: 0u32,
+        pcie_width: 0u32,
+        pcie_width_max: 0u32,
+        pcie_rx_kb: 0u32,
+        pcie_tx_kb: 0u32,
+        cuda_ver_raw: 0u32,
+        cpu_pct_x10: 0u32,
+        cpu_threads: 0u32,
+        disk_read_kb_s: 0u32,
+        disk_write_kb_s: 0u32,
+        reserved0: 0u32,
+        gpu_mem_used: 0u64,
+        gpu_mem_total: 0u64,
+        ram_used: 0u64,
+        ram_total: 0u64,
+        gpu_name: [0u8; 96],
+        gpu_bus: [0u8; 32],
+        driver_ver: [0u8; 64],
+        cpu_name: [0u8; 96],
+    }
+}
+
+/// Low-level C shim compiled from `c_src/strata_dl.c`.
+pub extern service StrataDlSys {
+    fn dlopen(path: std.ffi.CStr) -> u64 = "strata_dl_open"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "strata_dl_sym"
+    fn dlclose(handle: u64) -> i32 = "strata_dl_close"
+    fn add_dll_dir(dir: std.ffi.CStr) -> i32 = "strata_dl_add_dll_dir"
+    fn rss_bytes() -> u64 = "strata_dl_rss_bytes"
+    fn copy_cstr(ptr: u64, @ptr mut dst: [u8], dst_cap: u64) -> u64 = "strata_dl_copy_cstr"
+    fn copy_mem(ptr: u64, @ptr mut dst: [u8], len: u64) -> u64 = "strata_dl_copy_mem"
+    fn file_stat(path: std.ffi.CStr, mut out_size: U64Cell, mut out_mtime: F64Cell) -> i32 = "strata_dl_file_stat"
+    fn hw_sample(mut out: StrataHwSampleRaw) -> i32 = "strata_dl_hw_sample"
+    fn strvec_new() -> u64 = "strata_dl_strvec_new"
+    fn strvec_push(h: u64, s: std.ffi.CStr) -> i32 = "strata_dl_strvec_push"
+    fn strvec_free(h: u64) = "strata_dl_strvec_free"
+    fn engine_open_ex(
+        fn_open_ptr: u64,
+        argv_h: u64,
+        envk_h: u64,
+        envv_h: u64,
+        ready_timeout_ms: i32,
+        log_path: std.ffi.CStr,
+        mut out_eng: U64Cell,
+    ) -> i32 = "strata_dl_engine_open_ex"
+    fn gen_create(fn_generate_ptr: u64, fn_cancel_ptr: u64) -> u64 = "strata_dl_gen_create"
+    fn gen_destroy(runner_h: u64) = "strata_dl_gen_destroy"
+    fn gen_start(
+        runner_h: u64,
+        eng_ptr: u64,
+        req: StrataGenRequestRaw,
+        @ptr prompt_tokens: [i32],
+        prompt_len: i64,
+        @ptr biases: [StrataLogitBiasRaw],
+        n_biases: i32,
+        @ptr allowed_tokens: [i32],
+        n_allowed: i32,
+        draft_override: std.ffi.CStr,
+        use_mask_cb: i32,
+    ) -> i32 = "strata_dl_gen_start"
+    fn gen_poll(
+        runner_h: u64,
+        wait_ms: u32,
+        @ptr mut out_tokens: [i32],
+        @ptr mut out_lps: [StrataTokenLogprobRaw],
+        max_tokens: i32,
+        mut out_n_tokens: I32Cell,
+        mut out_has_lps: I32Cell,
+        @ptr mut out_mask_meta: [i32],
+        mut out_res: StrataGenResultRaw,
+    ) -> i32 = "strata_dl_gen_poll"
+    fn gen_supply_mask(
+        runner_h: u64,
+        @ptr words: [u32],
+        n_rows: i32,
+        @ptr cut_ids: [i32],
+        n_cut: i32,
+        status: i32,
+    ) -> i32 = "strata_dl_gen_supply_mask"
+    fn gen_cancel(runner_h: u64) = "strata_dl_gen_cancel"
+    fn gen_wait_idle(runner_h: u64) = "strata_dl_gen_wait_idle"
+    fn gen_is_busy(runner_h: u64) -> i32 = "strata_dl_gen_is_busy"
+}
+
+/// Dynamic `@indirect` bindings into `strata_capi.dll` (ABI v1).
+pub extern service StrataCapiIndirect {
+    @indirect fn abi_version(fp: u64) -> u32
+    @indirect fn engine_version(fp: u64) -> u64
+    @indirect fn last_error(fp: u64) -> u64
+    @indirect fn cuda_mem_info(fp: u64, device_index: i32, mut out_free: U64Cell, mut out_total: U64Cell) -> i32
+
+    @indirect fn tok_open(fp: u64, dir: std.ffi.CStr, mut out_tok: U64Cell) -> i32
+    @indirect fn tok_close(fp: u64, tok: u64)
+    @indirect fn tok_info(fp: u64, tok: u64, mut out_info: StrataTokenizerInfoRaw) -> i32
+    @indirect fn tok_encode(
+        fp: u64,
+        tok: u64,
+        @ptr text: [u8],
+        text_len: u64,
+        flags: u32,
+        @ptr mut out_ids: [i32],
+        out_cap: u64,
+        mut out_n: U64Cell,
+    ) -> i32
+    @indirect fn tok_decode(
+        fp: u64,
+        tok: u64,
+        @ptr ids: [i32],
+        n_ids: u64,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+        mut out_len: U64Cell,
+    ) -> i32
+    @indirect fn tok_piece(fp: u64, tok: u64, id: i32, mut out_ptr: U64Cell, mut out_len: U64Cell) -> i32
+    @indirect fn tok_piece_type(fp: u64, tok: u64, id: i32) -> i32
+    @indirect fn tok_id_of(fp: u64, tok: u64, @ptr s: [u8], len: u64) -> i32
+    @indirect fn tok_chat_template(
+        fp: u64,
+        tok: u64,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+        mut out_len: U64Cell,
+    ) -> i32
+
+    @indirect fn engine_close(fp: u64, eng: u64)
+    @indirect fn engine_info(fp: u64, eng: u64, mut out_info: StrataEngineInfoRaw) -> i32
+    @indirect fn engine_cancel(fp: u64, eng: u64)
+    @indirect fn engine_vram(fp: u64, eng: u64, reserve_mib: i64, device_index: i32, mut out_vram: StrataVramResultRaw) -> i32
+    @indirect fn engine_save_slot(fp: u64, eng: u64, path: std.ffi.CStr, mut out_res: StrataSlotResultRaw) -> i32
+    @indirect fn engine_restore_slot(fp: u64, eng: u64, path: std.ffi.CStr, mut out_res: StrataSlotResultRaw) -> i32
+}
+
+pub struct CapiLoadError {
+    pub message: str
+}
+
+pub struct StrataCapiTable {
+    pub dll_handle: u64
+    pub fp_abi_version: u64
+    pub fp_engine_version: u64
+    pub fp_last_error: u64
+    pub fp_cuda_mem_info: u64
+    pub fp_tok_open: u64
+    pub fp_tok_close: u64
+    pub fp_tok_info: u64
+    pub fp_tok_encode: u64
+    pub fp_tok_decode: u64
+    pub fp_tok_piece: u64
+    pub fp_tok_piece_type: u64
+    pub fp_tok_id_of: u64
+    pub fp_tok_chat_template: u64
+    pub fp_engine_open: u64
+    pub fp_engine_close: u64
+    pub fp_engine_info: u64
+    pub fp_engine_generate: u64
+    pub fp_engine_cancel: u64
+    pub fp_engine_vram: u64
+    pub fp_engine_save_slot: u64
+    pub fp_engine_restore_slot: u64
+}
+
+pub fn query_process_rss_bytes() -> u64 needs { StrataDlSys } {
+    StrataDlSys.rss_bytes()
+}
+
+pub fn stat_file(path: str) -> Option<(u64, f64)> needs { StrataDlSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        let sz = U64Cell { value: 0u64 }
+        let mt = F64Cell { value: 0.0 }
+        if StrataDlSys.file_stat(cs, mut sz, mut mt) != 0i32 {
+            return .None
+        }
+        .Some((sz.value, mt.value))
+    }
+}
+
+priv fn cbuf_to_str(buf: [u8]) -> str {
+    let end = buf.find_byte(0u64, buf.len(), 0u8)
+    std.text.from_utf8_lossy(buf[0u64..end])
+}
+
+priv fn read_cstr_ptr(ptr: u64) -> str needs { StrataDlSys } {
+    if ptr == 0u64 { return "" }
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let n = StrataDlSys.copy_cstr(ptr, mut buf, 1024u64)
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+priv fn require_sym(handle: u64, name: str) -> u64 needs { StrataDlSys } fails { CapiLoadError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(name) catch {
+            _ => fail CapiLoadError { message: "symbol name contains NUL: $name" }
+        }
+        let fp = StrataDlSys.dlsym(handle, cs)
+        if fp == 0u64 {
+            fail CapiLoadError { message: "missing required symbol '$name' in strata_capi.dll" }
+        }
+        fp
+    }
+}
+
+pub fn load_capi_table(dll_path: str, lib_dirs: [str]) -> StrataCapiTable needs {
+    StrataDlSys,
+    StrataCapiIndirect,
+} fails { CapiLoadError } {
+    let h: u64 = provide { std.mem.Arena } {
+        for dir in lib_dirs {
+            if !dir.is_empty() {
+                if (try std.ffi.CStr.from_str(dir)).ok() is .Some(cs) {
+                    let _ = StrataDlSys.add_dll_dir(cs)
+                }
+            }
+        }
+        let dll_cs = std.ffi.CStr.from_str(dll_path) catch {
+            _ => fail CapiLoadError { message: "invalid DLL path" }
+        }
+        StrataDlSys.dlopen(dll_cs)
+    }
+    if h == 0u64 {
+        fail CapiLoadError { message: "failed to LoadLibrary('$dll_path'); check CUDA bin/x64 lib_dirs" }
+    }
+    let fp_abi = require_sym(h, "strata_capi_abi_version")?
+    let abi = StrataCapiIndirect.abi_version(fp_abi)
+    if abi != STRATA_CAPI_ABI_VERSION {
+        let _ = StrataDlSys.dlclose(h)
+        fail CapiLoadError { message: "strata_capi ABI version mismatch: got $abi, expected $STRATA_CAPI_ABI_VERSION" }
+    }
+    StrataCapiTable {
+        dll_handle: h,
+        fp_abi_version: fp_abi,
+        fp_engine_version: require_sym(h, "strata_capi_engine_version")?,
+        fp_last_error: require_sym(h, "strata_last_error")?,
+        fp_cuda_mem_info: require_sym(h, "strata_cuda_mem_info")?,
+        fp_tok_open: require_sym(h, "strata_tok_open")?,
+        fp_tok_close: require_sym(h, "strata_tok_close")?,
+        fp_tok_info: require_sym(h, "strata_tok_info")?,
+        fp_tok_encode: require_sym(h, "strata_tok_encode")?,
+        fp_tok_decode: require_sym(h, "strata_tok_decode")?,
+        fp_tok_piece: require_sym(h, "strata_tok_piece")?,
+        fp_tok_piece_type: require_sym(h, "strata_tok_piece_type")?,
+        fp_tok_id_of: require_sym(h, "strata_tok_id_of")?,
+        fp_tok_chat_template: require_sym(h, "strata_tok_chat_template")?,
+        fp_engine_open: require_sym(h, "strata_engine_open")?,
+        fp_engine_close: require_sym(h, "strata_engine_close")?,
+        fp_engine_info: require_sym(h, "strata_engine_info")?,
+        fp_engine_generate: require_sym(h, "strata_engine_generate")?,
+        fp_engine_cancel: require_sym(h, "strata_engine_cancel")?,
+        fp_engine_vram: require_sym(h, "strata_engine_vram")?,
+        fp_engine_save_slot: require_sym(h, "strata_engine_save_slot")?,
+        fp_engine_restore_slot: require_sym(h, "strata_engine_restore_slot")?,
+    }
+}
+
+pub fn query_doctor_json(dll_path: str, lib_dirs: [str], tok_dir: str) -> str needs {
+    StrataDlSys,
+    StrataCapiIndirect,
+} fails { CapiLoadError } {
+    let tab = load_capi_table(dll_path, lib_dirs)?
+    let ver = read_cstr_ptr(StrataCapiIndirect.engine_version(tab.fp_engine_version))
+    let free_b = U64Cell { value: 0u64 }
+    let total_b = U64Cell { value: 0u64 }
+    let gpu_rc = StrataCapiIndirect.cuda_mem_info(tab.fp_cuda_mem_info, 0i32, mut free_b, mut total_b)
+    let tok_vocab: u32 = 0u32
+    let tok_pre: str = ""
+    if !tok_dir.is_empty() {
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(tok_dir)).ok() is .Some(tcs) {
+                let th = U64Cell { value: 0u64 }
+                if StrataCapiIndirect.tok_open(tab.fp_tok_open, tcs, mut th) == STRATA_OK && th.value != 0u64 {
+                    let ti = empty_tok_info()
+                    if StrataCapiIndirect.tok_info(tab.fp_tok_info, th.value, mut ti) == STRATA_OK {
+                        tok_vocab = ti.vocab_size
+                        tok_pre = cbuf_to_str(ti.pre)
+                    }
+                    StrataCapiIndirect.tok_close(tab.fp_tok_close, th.value)
+                }
+            }
+        }
+    }
+    let _ = StrataDlSys.dlclose(tab.dll_handle)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"abi_version\":1,\"engine_version\":")
+    std.json.push_str(mut out, ver)
+    out.push_str(",\"dll\":")
+    std.json.push_str(mut out, dll_path)
+    out.push_str(",\"cuda_ok\":")
+    out.push_str(if gpu_rc == STRATA_OK { "true" } else { "false" })
+    out.push_str(",\"vram_free_mib\":")
+    out.push_u64(free_b.value / 1_048_576u64)
+    out.push_str(",\"vram_total_mib\":")
+    out.push_u64(total_b.value / 1_048_576u64)
+    out.push_str(",\"tokenizer_vocab\":")
+    out.push_u64(tok_vocab.to_u64())
+    out.push_str(",\"tokenizer_pre\":")
+    std.json.push_str(mut out, tok_pre)
+    out.push_byte('}')
+    out.to_str() ?? "{\"ok\":true}"
+}
+
+// ---------------------------------------------------------------------------
+// Strata JSON Run-Config Parser (`configs/rtx4080-16gb-q4ks.local.json`)
+// ---------------------------------------------------------------------------
+
+pub struct EnvPair {
+    pub key: str
+    pub val: str
+}
+
+pub struct StrataRunConfig {
+    pub config_path: str = ""
+    pub capi_dll: str = ""
+    pub model_name: str = "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S"
+    pub arch: str = "qwen4exp_q4_lite"
+    pub tokenizer_dir: str = ""
+    pub web_dir: str = ""
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8084u16
+    pub api_key: str = ""
+    pub log_path: str = ""
+    pub expert_profile_save: str = ""
+    pub expert_profile_save_every: f64 = 10.0
+    pub api_monitor: bool = true
+    pub lazy_load: bool = false
+    pub fit_max_tokens: bool = true
+    pub strict_model: bool = false
+    pub aliases: Vec<str> = []
+    pub allowed_hosts: Vec<str> = []
+    pub lib_dirs: Vec<str> = []
+    pub env_vars: Vec<EnvPair> = []
+    pub engine_args: Vec<str> = []
+    pub reasoning_budget_tokens: i64 = 0i64
+}
+
+pub fn load_strata_run_config(path: str) -> StrataRunConfig needs { std.sys.Fs } fails { CapiLoadError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail CapiLoadError { message: "failed to read config '$path': $e" }
+    }
+    let slice: [u8] = if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        raw[3u64..raw.len()]
+    } else {
+        raw.view_of()
+    }
+    let cfg = StrataRunConfig { config_path: path.clone() }
+    try {
+        let root = std.json.Cursor.new(slice)
+        if !(root.kind()? is .Object) {
+            fail CapiLoadError { message: "config '$path' must be a JSON object" }
+        }
+        if root.opt_str("model_name")? is .Some(v) && !v.is_empty() { cfg.model_name = v }
+        if root.opt_str("arch")? is .Some(v) && !v.is_empty() { cfg.arch = v }
+        if root.opt_str("tokenizer")? is .Some(v) { cfg.tokenizer_dir = v }
+        if root.opt_str("capi_dll")? is .Some(v) { cfg.capi_dll = v }
+        if root.opt_str("web_dir")? is .Some(v) { cfg.web_dir = v }
+        if root.opt_str("host")? is .Some(v) && !v.is_empty() { cfg.host = v }
+        if root.opt_u64("port")? is .Some(p) && p <= 65535u64 { cfg.port = p.to_u16() }
+        if root.opt_str("api_key")? is .Some(v) { cfg.api_key = v }
+        if root.opt_str("log")? is .Some(v) { cfg.log_path = v }
+        if root.opt_str("expert_profile_save")? is .Some(v) { cfg.expert_profile_save = v }
+        if root.opt_f64("expert_profile_save_every")? is .Some(v) && v >= 0.0 { cfg.expert_profile_save_every = v }
+        if root.opt_bool("api_monitor")? is .Some(v) { cfg.api_monitor = v }
+        if root.opt_bool("lazy_load")? is .Some(v) { cfg.lazy_load = v }
+        if root.opt_bool("fit_max_tokens")? is .Some(v) { cfg.fit_max_tokens = v }
+        if root.opt_i64("reasoning_budget_tokens")? is .Some(v) && v > 0i64 { cfg.reasoning_budget_tokens = v }
+
+        if root.opt_field("lib_dirs")? is .Some(ld) && ld.kind()? is .Array {
+            let cur = ld
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                if el.kind()? is .Str { cfg.lib_dirs.push(el.as_str()?) }
+            }
+        }
+        if root.opt_field("aliases")? is .Some(al) && al.kind()? is .Array {
+            let cur = al
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                if el.kind()? is .Str {
+                    let s = el.as_str()?
+                    if !s.is_empty() { cfg.aliases.push(s) }
+                }
+            }
+        }
+        if root.opt_field("allowed_hosts")? is .Some(ah) {
+            match ah.kind()? {
+                .Str => {
+                    let s = ah.as_str()?
+                    if !s.is_empty() { cfg.allowed_hosts.push(s) }
+                }
+                .Array => {
+                    let cur = ah
+                    loop {
+                        let .Some(el) = cur.next_elem()? else { break }
+                        if el.kind()? is .Str {
+                            let s = el.as_str()?
+                            if !s.is_empty() { cfg.allowed_hosts.push(s) }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        if root.opt_field("args")? is .Some(ag) && ag.kind()? is .Array {
+            let cur = ag
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                match el.kind()? {
+                    .Str => cfg.engine_args.push(el.as_str()?)
+                    .Number => cfg.engine_args.push(std.text.from_utf8_lossy(el.raw()?))
+                    _ => ()
+                }
+            }
+        }
+        if root.opt_field("env")? is .Some(ev) && ev.kind()? is .Object {
+            let cur = ev
+            loop {
+                let .Some(f) = cur.next_field()? else { break }
+                let k = f.key_str()?
+                let v: str = match f.value.kind()? {
+                    .Str => f.value.as_str()?
+                    .Number => std.text.from_utf8_lossy(f.value.raw()?)
+                    .Bool => if f.value.as_bool()? { "1" } else { "0" }
+                    _ => continue
+                }
+                cfg.env_vars.push(EnvPair { key: k, val: v })
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail CapiLoadError { message: "malformed JSON in config '$path'" }
+        CapiLoadError { message } => fail CapiLoadError { message }
+    }
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// LiveEngine: Zero-IPC Dynamic `strata_capi.dll` Implementation of `Engine`
+// ---------------------------------------------------------------------------
+
+priv struct ActiveLiveFlight {
+    id: u64
+    grammar: Option<strata_blood.engine.GrammarSession>
+    in_reasoning: bool
+    has_grammar: bool
+    mask_buf: Vec<u32>
+    forced_after_think: str
+    want_logprobs: bool
+    top_logprobs: i32
+    prompt_tokens: u32
+    emitted_tokens: u32
+    draft_windows: u64
+    utf8_carry: std.bytes.Bytes
+    tok_buf: Vec<i32>
+    lp_buf: Vec<StrataTokenLogprobRaw>
+    mask_meta: [i32; 3]
+}
+
+priv struct LiveEngineState {
+    cfg: StrataRunConfig
+    tab: StrataCapiTable
+    tok_h: u64
+    tok_info: StrataTokenizerInfoRaw
+    eng_h: u64
+    eng_info: StrataEngineInfoRaw
+    runner_h: u64
+    grammar_vocab_h: u64
+    chat_template: str
+    family: str
+    chat_format: str
+    gen: u64
+    next_flight_id: u64
+    flight: Option<ActiveLiveFlight>
+    piece_scratch: Vec<u8>
+}
+
+priv fn capi_last_err(tab: StrataCapiTable) -> str needs { StrataDlSys, StrataCapiIndirect } {
+    read_cstr_ptr(StrataCapiIndirect.last_error(tab.fp_last_error))
+}
+
+priv fn tok_encode_raw(
+    tab: StrataCapiTable,
+    tok_h: u64,
+    text: [u8],
+    parse_special: bool,
+) -> Vec<i32> needs { StrataDlSys, StrataCapiIndirect } fails { strata_blood.engine.EngineError } {
+    if text.len() == 0u64 { return [] }
+    let flags: u32 = if parse_special { STRATA_TOK_PARSE_SPECIAL } else { 0u32 }
+    let cap: u64 = text.len() + 32u64
+    let buf: Vec<i32> = Vec.filled<i32>(cap, 0i32)
+    let out_n = U64Cell { value: 0u64 }
+    let rc = StrataCapiIndirect.tok_encode(tab.fp_tok_encode, tok_h, text, text.len(), flags, mut buf, cap, mut out_n)
+    if rc == STRATA_ERR_BUFFER_TOO_SMALL {
+        let need = out_n.value + 16u64
+        buf = Vec.filled<i32>(need, 0i32)
+        let rc2 = StrataCapiIndirect.tok_encode(tab.fp_tok_encode, tok_h, text, text.len(), flags, mut buf, need, mut out_n)
+        if rc2 != STRATA_OK {
+            fail strata_blood.engine.EngineError { kind: .Internal, message: "tok_encode failed: ${capi_last_err(tab)}" }
+        }
+    } else if rc != STRATA_OK {
+        fail strata_blood.engine.EngineError { kind: .Internal, message: "tok_encode failed: ${capi_last_err(tab)}" }
+    }
+    buf.truncate(out_n.value)
+    buf
+}
+
+priv fn tok_decode_raw(
+    tab: StrataCapiTable,
+    tok_h: u64,
+    ids: [i32],
+) -> str needs { StrataDlSys, StrataCapiIndirect } fails { strata_blood.engine.EngineError } {
+    if ids.len() == 0u64 { return "" }
+    let cap: u64 = ids.len() * 12u64 + 64u64
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let out_len = U64Cell { value: 0u64 }
+    let rc = StrataCapiIndirect.tok_decode(tab.fp_tok_decode, tok_h, ids, ids.len(), mut buf, cap, mut out_len)
+    if rc == STRATA_ERR_BUFFER_TOO_SMALL {
+        let need = out_len.value + 32u64
+        buf = Vec.filled<u8>(need, 0u8)
+        let rc2 = StrataCapiIndirect.tok_decode(tab.fp_tok_decode, tok_h, ids, ids.len(), mut buf, need, mut out_len)
+        if rc2 != STRATA_OK {
+            fail strata_blood.engine.EngineError { kind: .Internal, message: "tok_decode failed: ${capi_last_err(tab)}" }
+        }
+    } else if rc != STRATA_OK {
+        fail strata_blood.engine.EngineError { kind: .Internal, message: "tok_decode failed: ${capi_last_err(tab)}" }
+    }
+    std.text.from_utf8_lossy(buf[0u64..out_len.value])
+}
+
+priv fn tok_piece_bytes_into(
+    tab: StrataCapiTable,
+    tok_h: u64,
+    id: i32,
+    mut scratch: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) needs { StrataDlSys, StrataCapiIndirect } {
+    let ptr = U64Cell { value: 0u64 }
+    let len = U64Cell { value: 0u64 }
+    if StrataCapiIndirect.tok_piece(tab.fp_tok_piece, tok_h, id, mut ptr, mut len) != STRATA_OK {
+        return
+    }
+    if ptr.value == 0u64 || len.value == 0u64 { return }
+    if len.value > scratch.len() {
+        scratch = Vec.filled<u8>(len.value + 64u64, 0u8)
+    }
+    let copied = StrataDlSys.copy_mem(ptr.value, mut scratch, len.value)
+    out.push_bytes(scratch[0u64..copied])
+}
+
+/// Flushes complete UTF-8 sequences from `carry` into a `str`, holding any trailing
+/// incomplete multi-byte UTF-8 sequence (1..3 bytes) for the next window.
+priv fn drain_complete_utf8(mut carry: std.bytes.Bytes) -> str {
+    let n = carry.len()
+    if n == 0u64 { return "" }
+    let view = carry.view_of()
+    // Find longest prefix ending at a valid UTF-8 codepoint boundary.
+    let cut: u64 = n
+    let back: u64 = if n < 4u64 { n } else { 4u64 }
+    let start_check = n - back
+    let i = n
+    while i > start_check {
+        i -= 1u64
+        let b = view[i]
+        if (b & 0x80u8) == 0u8 {
+            // ASCII byte: everything up to n is complete.
+            break
+        }
+        if (b & 0xC0u8) != 0x80u8 {
+            // Leading byte of a multi-byte UTF-8 sequence at `i`.
+            let expected: u64 = if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+                else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+                else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+                else { 1u64 }
+            if n - i < expected {
+                cut = i
+            }
+            break
+        }
+    }
+    if cut == 0u64 { return "" }
+    let s = std.text.from_utf8_lossy(view[0u64..cut])
+    if cut == n {
+        carry.clear()
+    } else {
+        carry.consume(cut)
+    }
+    s
+}
+
+priv fn push_f32_4(mut out: std.bytes.Bytes, v: f32) {
+    let d: f64 = v.to_f64()
+    if !(d == d) || d > 1_000_000.0 || d < -1_000_000.0 {
+        out.push_str("0.0")
+        return
+    }
+    let neg = d < 0.0
+    let a = if neg { 0.0 - d } else { d }
+    let scaled: u64 = (a * 10_000.0 + 0.5).to_u64()
+    if neg && scaled > 0u64 { out.push_byte('-') }
+    out.push_u64(scaled / 10_000u64)
+    out.push_byte('.')
+    let frac = scaled % 10_000u64
+    if frac < 1000u64 { out.push_byte('0') }
+    if frac < 100u64 { out.push_byte('0') }
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn format_window_logprobs_json(
+    tab: StrataCapiTable,
+    tok_h: u64,
+    lps: [StrataTokenLogprobRaw],
+    n: u64,
+    mut piece_scratch: Vec<u8>,
+) -> str needs { StrataDlSys, StrataCapiIndirect } {
+    let out = std.bytes.Bytes.with_capacity(n * 192u64)
+    let tmp = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..n {
+        if i > 0u64 { out.push_byte(',') }
+        let lp = lps[i]
+        tmp.clear()
+        tok_piece_bytes_into(tab, tok_h, lp.token_id, mut piece_scratch, mut tmp)
+        out.push_str("{\"token\":")
+        std.json.push_str_bytes(mut out, tmp.view_of())
+        out.push_str(",\"logprob\":")
+        push_f32_4(mut out, lp.logprob)
+        out.push_str(",\"bytes\":[")
+        let tv = tmp.view_of()
+        for bi in 0u64..tv.len() {
+            if bi > 0u64 { out.push_byte(',') }
+            out.push_u64(tv[bi].to_u64())
+        }
+        out.push_str("],\"top_logprobs\":[")
+        let nt: u64 = if lp.n_top > 0i32 {
+            let u = lp.n_top.to_u64()
+            if u > STRATA_LOGPROB_MAX_TOP { STRATA_LOGPROB_MAX_TOP } else { u }
+        } else {
+            0u64
+        }
+        for ti in 0u64..nt {
+            if ti > 0u64 { out.push_byte(',') }
+            tmp.clear()
+            tok_piece_bytes_into(tab, tok_h, lp.top_ids[ti], mut piece_scratch, mut tmp)
+            out.push_str("{\"token\":")
+            std.json.push_str_bytes(mut out, tmp.view_of())
+            out.push_str(",\"logprob\":")
+            push_f32_4(mut out, lp.top_logprobs[ti])
+            out.push_str(",\"bytes\":[")
+            let sv = tmp.view_of()
+            for bi in 0u64..sv.len() {
+                if bi > 0u64 { out.push_byte(',') }
+                out.push_u64(sv[bi].to_u64())
+            }
+            out.push_str("]}")
+        }
+        out.push_str("]}")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn open_engine_instance(
+    tab: StrataCapiTable,
+    cfg: StrataRunConfig,
+) -> (u64, StrataEngineInfoRaw) needs { StrataDlSys, StrataCapiIndirect } fails { CapiLoadError } {
+    let av = StrataDlSys.strvec_new()
+    let ek = StrataDlSys.strvec_new()
+    let ev = StrataDlSys.strvec_new()
+    defer {
+        StrataDlSys.strvec_free(av)
+        StrataDlSys.strvec_free(ek)
+        StrataDlSys.strvec_free(ev)
+    }
+    provide { std.mem.Arena } {
+        for arg in cfg.engine_args {
+            if (try std.ffi.CStr.from_str(arg)).ok() is .Some(cs) {
+                let _ = StrataDlSys.strvec_push(av, cs)
+            }
+        }
+        for pair in cfg.env_vars {
+            if (try std.ffi.CStr.from_str(pair.key)).ok() is .Some(kcs) {
+                if (try std.ffi.CStr.from_str(pair.val)).ok() is .Some(vcs) {
+                    let _ = StrataDlSys.strvec_push(ek, kcs)
+                    let _ = StrataDlSys.strvec_push(ev, vcs)
+                }
+            }
+        }
+        let log_cs = std.ffi.CStr.from_str(cfg.log_path) catch {
+            _ => std.ffi.CStr.from_str("") catch { _ => fail CapiLoadError { message: "bad log path" } }
+        }
+        let eng_cell = U64Cell { value: 0u64 }
+        let rc = StrataDlSys.engine_open_ex(tab.fp_engine_open, av, ek, ev, 900_000i32, log_cs, mut eng_cell)
+        if rc != STRATA_OK || eng_cell.value == 0u64 {
+            fail CapiLoadError { message: "strata_engine_open failed ($rc): ${capi_last_err(tab)}" }
+        }
+        let info = empty_engine_info()
+        let _ = StrataCapiIndirect.engine_info(tab.fp_engine_info, eng_cell.value, mut info)
+        (eng_cell.value, info)
+    }
+}
+
+priv fn ensure_grammar_vocab(mut s: LiveEngineState) -> u64 needs {
+    StrataDlSys,
+    StrataCapiIndirect,
+    strata_blood.engine.BgGrammarSys,
+} {
+    if s.grammar_vocab_h != 0u64 { return s.grammar_vocab_h }
+    let nv = s.tok_info.vocab_size.to_u64()
+    if nv == 0u64 || s.tok_h == 0u64 { return 0u64 }
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(nv + 1u64)
+    let data = std.bytes.Bytes.with_capacity(nv * 7u64)
+    let stops: Vec<u32> = []
+    if s.tok_info.im_end_id >= 0i32 { stops.push(s.tok_info.im_end_id.to_u32()) }
+    if s.tok_info.eos_id >= 0i32 && s.tok_info.eos_id != s.tok_info.im_end_id {
+        stops.push(s.tok_info.eos_id.to_u32())
+    }
+    let specials: Vec<u32> = []
+    offsets.push(0u32)
+    for i in 0u64..nv {
+        let tid = i.to_i32()
+        tok_piece_bytes_into(s.tab, s.tok_h, tid, mut s.piece_scratch, mut data)
+        offsets.push(data.len().to_u32())
+        if s.tab.fp_tok_piece_type != 0u64 {
+            let ptype = StrataCapiIndirect.tok_piece_type(s.tab.fp_tok_piece_type, s.tok_h, tid)
+            if (ptype == 3i32 || ptype == 4i32) && tid != s.tok_info.im_end_id && tid != s.tok_info.eos_id {
+                specials.push(i.to_u32())
+            }
+        }
+    }
+    let vh = strata_blood.engine.BgGrammarSys.vocab_new_ex(offsets, data, stops, specials, nv.to_u32(), 0u32, 0u32)
+    s.grammar_vocab_h = vh
+    vh
+}
+
+priv fn find_pack_arg(args: [str]) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == "--pack" || args[i] == "--native" {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn clone_run_config(c: StrataRunConfig) -> StrataRunConfig {
+    let al: Vec<str> = []
+    for x in c.aliases { al.push(x.clone()) }
+    let ah: Vec<str> = []
+    for x in c.allowed_hosts { ah.push(x.clone()) }
+    let ld: Vec<str> = []
+    for x in c.lib_dirs { ld.push(x.clone()) }
+    let ev: Vec<EnvPair> = []
+    for p in c.env_vars { ev.push(EnvPair { key: p.key.clone(), val: p.val.clone() }) }
+    let ag: Vec<str> = []
+    for x in c.engine_args { ag.push(x.clone()) }
+    StrataRunConfig {
+        config_path: c.config_path.clone(),
+        capi_dll: c.capi_dll.clone(),
+        model_name: c.model_name.clone(),
+        arch: c.arch.clone(),
+        tokenizer_dir: c.tokenizer_dir.clone(),
+        web_dir: c.web_dir.clone(),
+        host: c.host.clone(),
+        port: c.port,
+        api_key: c.api_key.clone(),
+        log_path: c.log_path.clone(),
+        expert_profile_save: c.expert_profile_save.clone(),
+        expert_profile_save_every: c.expert_profile_save_every,
+        api_monitor: c.api_monitor,
+        lazy_load: c.lazy_load,
+        fit_max_tokens: c.fit_max_tokens,
+        strict_model: c.strict_model,
+        aliases: move al,
+        allowed_hosts: move ah,
+        lib_dirs: move ld,
+        env_vars: move ev,
+        engine_args: move ag,
+        reasoning_budget_tokens: c.reasoning_budget_tokens,
+    }
+}
+
+priv fn init_live_engine_state(cfg: StrataRunConfig) -> std.sync.Mutex<LiveEngineState> needs {
+    StrataDlSys,
+    StrataCapiIndirect,
+} fails { CapiLoadError } {
+    let tab = load_capi_table(cfg.capi_dll, cfg.lib_dirs)?
+    let tok_path: str = if !cfg.tokenizer_dir.is_empty() { cfg.tokenizer_dir.clone() } else { find_pack_arg(cfg.engine_args) }
+    if tok_path.is_empty() {
+        let _ = StrataDlSys.dlclose(tab.dll_handle)
+        fail CapiLoadError { message: "tokenizer path missing (set --tokenizer or config.tokenizer)" }
+    }
+    let tok_cell = U64Cell { value: 0u64 }
+    let trc: i32 = provide { std.mem.Arena } {
+        let tok_cs = std.ffi.CStr.from_str(tok_path) catch {
+            _ => {
+                let _ = StrataDlSys.dlclose(tab.dll_handle)
+                fail CapiLoadError { message: "invalid tokenizer path" }
+            }
+        }
+        StrataCapiIndirect.tok_open(tab.fp_tok_open, tok_cs, mut tok_cell)
+    }
+    if trc != STRATA_OK || tok_cell.value == 0u64 {
+        let msg = capi_last_err(tab)
+        let _ = StrataDlSys.dlclose(tab.dll_handle)
+        fail CapiLoadError { message: "strata_tok_open('$tok_path') failed ($trc): $msg" }
+    }
+    let tinfo = empty_tok_info()
+    let _ = StrataCapiIndirect.tok_info(tab.fp_tok_info, tok_cell.value, mut tinfo)
+
+    let tpl_str: str = if tinfo.has_chat_template != 0u32 {
+        let tbuf = Vec.filled<u8>(65_536u64, 0u8)
+        let tlen = U64Cell { value: 0u64 }
+        let rc_t = StrataCapiIndirect.tok_chat_template(tab.fp_tok_chat_template, tok_cell.value, mut tbuf, 65_536u64, mut tlen)
+        if rc_t == STRATA_OK { std.text.from_utf8_lossy(tbuf[0u64..tlen.value]) } else { "" }
+    } else {
+        ""
+    }
+
+    let pre = cbuf_to_str(tinfo.pre)
+    let fam: str = if cfg.arch.contains("qwen4") || pre == "qwen4" || tpl_str.contains("Reasoning effort is set to") {
+        "qwen4"
+    } else if cfg.arch.contains("qwen35") || pre == "qwen35" {
+        "qwen35"
+    } else {
+        "chatml"
+    }
+
+    let eng_h: u64 = 0u64
+    let einfo = empty_engine_info()
+    if !cfg.lazy_load {
+        let (eh, ei) = open_engine_instance(tab, cfg)?
+        eng_h = eh
+        einfo = ei
+    }
+    let runner_h = StrataDlSys.gen_create(tab.fp_engine_generate, tab.fp_engine_cancel)
+    if runner_h == 0u64 {
+        if eng_h != 0u64 { StrataCapiIndirect.engine_close(tab.fp_engine_close, eng_h) }
+        StrataCapiIndirect.tok_close(tab.fp_tok_close, tok_cell.value)
+        let _ = StrataDlSys.dlclose(tab.dll_handle)
+        fail CapiLoadError { message: "failed to create generation runner thread" }
+    }
+
+    std.sync.Mutex.new(LiveEngineState {
+        cfg: clone_run_config(cfg),
+        tab,
+        tok_h: tok_cell.value,
+        tok_info: tinfo,
+        eng_h,
+        eng_info: einfo,
+        runner_h,
+        grammar_vocab_h: 0u64,
+        chat_template: tpl_str,
+        family: fam.clone(),
+        chat_format: fam,
+        gen: if eng_h != 0u64 { 1u64 } else { 0u64 },
+        next_flight_id: 1u64,
+        flight: .None,
+        piece_scratch: Vec.filled<u8>(512u64, 0u8),
+    })
+}
+
+priv fn close_live_engine_state(state: std.sync.Mutex<LiveEngineState>) needs {
+    StrataDlSys,
+    StrataCapiIndirect,
+    strata_blood.engine.BgGrammarSys,
+} {
+    state.with { mut s =>
+        if s.runner_h != 0u64 {
+            StrataDlSys.gen_destroy(s.runner_h)
+            s.runner_h = 0u64
+        }
+        if std.mem.take(mut s.flight) is .Some(fl) {
+            if fl.grammar is .Some(gs) { gs.close() }
+        }
+        if s.grammar_vocab_h != 0u64 {
+            strata_blood.engine.free_grammar_vocab(s.grammar_vocab_h)
+            s.grammar_vocab_h = 0u64
+        }
+        if s.eng_h != 0u64 {
+            StrataCapiIndirect.engine_close(s.tab.fp_engine_close, s.eng_h)
+            s.eng_h = 0u64
+        }
+        if s.tok_h != 0u64 {
+            StrataCapiIndirect.tok_close(s.tab.fp_tok_close, s.tok_h)
+            s.tok_h = 0u64
+        }
+        if s.tab.dll_handle != 0u64 {
+            let _ = StrataDlSys.dlclose(s.tab.dll_handle)
+            s.tab.dll_handle = 0u64
+        }
+    }
+}
+
+pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
+    StrataDlSys,
+    StrataCapiIndirect,
+    strata_blood.engine.BgGrammarSys,
+} fails { CapiLoadError } {
+    let state: std.sync.Mutex<LiveEngineState> = init_live_engine_state(cfg)?
+    defer close_live_engine_state(state)
+
+    fn info() -> strata_blood.engine.ModelInfo {
+        state.with { s =>
+            let free_b = U64Cell { value: 0u64 }
+            let total_b = U64Cell { value: 0u64 }
+            let _ = StrataCapiIndirect.cuda_mem_info(s.tab.fp_cuda_mem_info, 0i32, mut free_b, mut total_b)
+            let vtot = total_b.value / 1_048_576u64
+            let vfree = free_b.value / 1_048_576u64
+            let vused = if vtot >= vfree { vtot - vfree } else { 0u64 }
+            let rss = StrataDlSys.rss_bytes() / 1_048_576u64
+            let loaded = s.eng_h != 0u64
+            let ctx: u64 = if s.eng_info.max_context > 0i64 { s.eng_info.max_context.to_u64() } else { 524_288u64 }
+            let kv_res: u64 = if s.eng_info.kv_resident > 0i64 { s.eng_info.kv_resident.to_u64() } else { 0u64 }
+            let ver = cbuf_to_str(s.eng_info.engine_version)
+            let kvf = cbuf_to_str(s.eng_info.kv_format)
+            let drf = cbuf_to_str(s.eng_info.drafter_kind)
+            strata_blood.engine.ModelInfo {
+                model_id: s.cfg.model_name.clone(),
+                arch: s.cfg.arch.clone(),
+                family: s.family.clone(),
+                chat_format: s.chat_format.clone(),
+                backend_name: "strata-capi",
+                engine_version: if ver.is_empty() { "0.1.89-relic-capi" } else { ver },
+                drafter_kind: if drf.is_empty() { "dflash2" } else { drf },
+                kv_format: if kvf.is_empty() { "int8" } else { kvf },
+                n_vocab: s.tok_info.vocab_size.to_u64(),
+                context_length: ctx,
+                kv_resident: kv_res,
+                loaded,
+                auto_load: true,
+                supports_logit_bias: (s.eng_info.flags & STRATA_INFO_LOGIT_BIAS) != 0u32,
+                supports_logprobs: true,
+                supports_hold: (s.eng_info.flags & STRATA_INFO_HOLD) != 0u32,
+                supports_token_mask: (s.eng_info.flags & STRATA_INFO_TOKEN_MASK) != 0u32,
+                vram_elastic: (s.eng_info.flags & STRATA_INFO_VRAM_ELASTIC) != 0u32,
+                uses_control_marks: s.tok_info.think_close_id >= 0i32 || s.tok_info.tool_call_open_id >= 0i32,
+                expert_slots: if s.eng_info.expert_slots > 0i64 { s.eng_info.expert_slots.to_u64() } else { 0u64 },
+                experts_total: if s.eng_info.experts_total > 0i64 { s.eng_info.experts_total.to_u64() } else { 0u64 },
+                expert_cache_mib: if s.eng_info.expert_cache_mib > 0i64 { s.eng_info.expert_cache_mib.to_u64() } else { 0u64 },
+                vram_free_mib: if s.eng_info.vram_free_mib > 0i64 { s.eng_info.vram_free_mib.to_u64() } else { vfree },
+                vram_used_mib: vused,
+                vram_total_mib: vtot,
+                ram_used_mib: rss,
+                arena_mib: if s.eng_info.arena_mib > 0i64 { s.eng_info.arena_mib.to_u64() } else { 0u64 },
+                conversation_cache_mib: if s.eng_info.conversation_cache_mib > 0i64 { s.eng_info.conversation_cache_mib.to_u64() } else { 0u64 },
+                conversation_cache_slots: if s.eng_info.conversation_cache_slots > 0i32 { s.eng_info.conversation_cache_slots.to_u32() } else { 0u32 },
+                spec: if s.eng_info.spec > 0i32 { s.eng_info.spec.to_u32() } else { 1u32 },
+                lookup: if s.eng_info.lookup > 0i32 { s.eng_info.lookup.to_u32() } else { 0u32 },
+                pool_workers: if s.eng_info.pool_workers > 0i32 { s.eng_info.pool_workers.to_u32() } else { 0u32 },
+                batch_slots: if s.eng_info.batch_slots > 0i32 { s.eng_info.batch_slots.to_u32() } else { 1u32 },
+                gen: s.gen,
+                model_path: find_pack_arg(s.cfg.engine_args),
+                chat_template: s.chat_template.clone(),
+            }
+        }
+    }
+
+    fn busy() -> bool {
+        state.with { s => s.flight is .Some(_) || StrataDlSys.gen_is_busy(s.runner_h) != 0i32 }
+    }
+
+    fn load() -> str fails { strata_blood.engine.EngineError } {
+        state.with { mut s =>
+            if s.eng_h != 0u64 { return "loaded" }
+            let (eh, ei) = open_engine_instance(s.tab, s.cfg) catch {
+                CapiLoadError { message } => fail strata_blood.engine.EngineError { kind: .Internal, message }
+            }
+            s.eng_h = eh
+            s.eng_info = ei
+            s.gen += 1u64
+            "loaded"
+        }
+    }
+
+    fn unload() -> str fails { strata_blood.engine.EngineError } {
+        state.with { mut s =>
+            if s.flight is .Some(_) || StrataDlSys.gen_is_busy(s.runner_h) != 0i32 {
+                return "busy"
+            }
+            if s.eng_h == 0u64 { return "not loaded" }
+            StrataCapiIndirect.engine_close(s.tab.fp_engine_close, s.eng_h)
+            s.eng_h = 0u64
+            "unloaded"
+        }
+    }
+
+    fn vram(reserve_mib: i64, device_index: i32) -> strata_blood.engine.VramAdjustReport fails { strata_blood.engine.EngineError } {
+        state.with { mut s =>
+            if s.eng_h == 0u64 {
+                fail strata_blood.engine.EngineError { kind: .NotLoaded, message: "engine is not loaded" }
+            }
+            let vr = empty_vram_result()
+            let rc = StrataCapiIndirect.engine_vram(s.tab.fp_engine_vram, s.eng_h, reserve_mib, device_index, mut vr)
+            if rc != STRATA_OK {
+                fail strata_blood.engine.EngineError { kind: .Internal, message: "vram adjust failed: ${cbuf_to_str(vr.error_msg)}" }
+            }
+            let _ = StrataCapiIndirect.engine_info(s.tab.fp_engine_info, s.eng_h, mut s.eng_info)
+            strata_blood.engine.VramAdjustReport {
+                ok: vr.ok != 0i32,
+                reserve_mib: vr.reserve_mib,
+                expert_slots: vr.expert_slots,
+                expert_slots_full: vr.expert_slots_full,
+                expert_cache_mib: vr.expert_cache_mib,
+                expert_cache_full_mib: vr.expert_cache_full_mib,
+                vram_free_mib: vr.vram_free_mib,
+                prompt_chunk: vr.prompt_chunk,
+                error_msg: cbuf_to_str(vr.error_msg),
+            }
+        }
+    }
+
+    fn save_slot(path: str) -> strata_blood.engine.SlotIoReport fails { strata_blood.engine.EngineError } {
+        state.with { s =>
+            if s.eng_h == 0u64 {
+                fail strata_blood.engine.EngineError { kind: .NotLoaded, message: "engine is not loaded" }
+            }
+            let sr = empty_slot_result()
+            let rc: i32 = provide { std.mem.Arena } {
+                let cs = std.ffi.CStr.from_str(path) catch {
+                    _ => fail strata_blood.engine.EngineError { kind: .InvalidRequest, message: "invalid slot path" }
+                }
+                StrataCapiIndirect.engine_save_slot(s.tab.fp_engine_save_slot, s.eng_h, cs, mut sr)
+            }
+            if rc != STRATA_OK {
+                fail strata_blood.engine.EngineError { kind: .Internal, message: "save_slot failed: ${cbuf_to_str(sr.error_msg)}" }
+            }
+            strata_blood.engine.SlotIoReport {
+                ok: sr.ok != 0i32,
+                tokens: sr.tokens,
+                bytes: sr.bytes,
+                elapsed_ms: sr.elapsed_ms,
+                error_msg: cbuf_to_str(sr.error_msg),
+            }
+        }
+    }
+
+    fn restore_slot(path: str) -> strata_blood.engine.SlotIoReport fails { strata_blood.engine.EngineError } {
+        state.with { s =>
+            if s.eng_h == 0u64 {
+                fail strata_blood.engine.EngineError { kind: .NotLoaded, message: "engine is not loaded" }
+            }
+            let sr = empty_slot_result()
+            let rc: i32 = provide { std.mem.Arena } {
+                let cs = std.ffi.CStr.from_str(path) catch {
+                    _ => fail strata_blood.engine.EngineError { kind: .InvalidRequest, message: "invalid slot path" }
+                }
+                StrataCapiIndirect.engine_restore_slot(s.tab.fp_engine_restore_slot, s.eng_h, cs, mut sr)
+            }
+            if rc != STRATA_OK {
+                fail strata_blood.engine.EngineError { kind: .Internal, message: "restore_slot failed: ${cbuf_to_str(sr.error_msg)}" }
+            }
+            strata_blood.engine.SlotIoReport {
+                ok: sr.ok != 0i32,
+                tokens: sr.tokens,
+                bytes: sr.bytes,
+                elapsed_ms: sr.elapsed_ms,
+                error_msg: cbuf_to_str(sr.error_msg),
+            }
+        }
+    }
+
+    fn encode_text(text: str, parse_special: bool) -> Vec<i32> fails { strata_blood.engine.EngineError } {
+        state.with { s =>
+            let b: [u8] = text
+            tok_encode_raw(s.tab, s.tok_h, b, parse_special)?
+        }
+    }
+
+    fn encode_segments(segs: [strata_blood.engine.PromptSegment]) -> Vec<i32> fails { strata_blood.engine.EngineError } {
+        state.with { s =>
+            let all: Vec<i32> = Vec.with_capacity<i32>(256u64)
+            for seg in segs {
+                let b: [u8] = seg.text
+                if b.len() == 0u64 { continue }
+                let ids = tok_encode_raw(s.tab, s.tok_h, b, seg.allow_special)?
+                for id in ids { all.push(id) }
+            }
+            all
+        }
+    }
+
+    fn decode_tokens(ids: [i32]) -> str fails { strata_blood.engine.EngineError } {
+        state.with { s => tok_decode_raw(s.tab, s.tok_h, ids)? }
+    }
+
+    fn start(req: strata_blood.engine.GenRequest) -> u64 fails { strata_blood.engine.EngineError } {
+        state.with { mut s =>
+            if s.flight is .Some(_) || StrataDlSys.gen_is_busy(s.runner_h) != 0i32 {
+                fail strata_blood.engine.EngineError { kind: .Busy, message: "engine is busy" }
+            }
+            if s.eng_h == 0u64 {
+                let (eh, ei) = open_engine_instance(s.tab, s.cfg) catch {
+                    CapiLoadError { message } => fail strata_blood.engine.EngineError { kind: .Internal, message }
+                }
+                s.eng_h = eh
+                s.eng_info = ei
+                s.gen += 1u64
+            }
+
+            // Encode prompt (per-segment anti-injection when segments are provided)
+            let prompt_ids: Vec<i32> = Vec.with_capacity<i32>(req.prompt.len() / 3u64 + 32u64)
+            if req.prompt_segments.len() > 0u64 {
+                for seg in req.prompt_segments {
+                    let sb: [u8] = seg.text
+                    if sb.len() == 0u64 { continue }
+                    let piece_ids = tok_encode_raw(s.tab, s.tok_h, sb, seg.allow_special)?
+                    for id in piece_ids { prompt_ids.push(id) }
+                }
+            } else {
+                let pb: [u8] = req.prompt
+                prompt_ids = tok_encode_raw(s.tab, s.tok_h, pb, true)?
+            }
+            if prompt_ids.len() == 0u64 {
+                fail strata_blood.engine.EngineError { kind: .InvalidRequest, message: "empty prompt" }
+            }
+            let max_ctx: u64 = if s.eng_info.max_context > 0i64 { s.eng_info.max_context.to_u64() } else { 524_288u64 }
+            if prompt_ids.len() >= max_ctx {
+                fail strata_blood.engine.EngineError {
+                    kind: .InvalidRequest,
+                    message: "prompt (${prompt_ids.len()} tokens) exceeds engine max_context ($max_ctx)",
+                }
+            }
+
+            // Fit max_new to remaining context room
+            let room: u64 = max_ctx - prompt_ids.len()
+            let req_max: u64 = if req.sampling.max_tokens == 0u32 { room } else { req.sampling.max_tokens.to_u64() }
+            let eff_max: u64 = if req_max > room {
+                if s.cfg.fit_max_tokens { room } else {
+                    fail strata_blood.engine.EngineError {
+                        kind: .InvalidRequest,
+                        message: "prompt (${prompt_ids.len()}) + max_tokens ($req_max) exceeds max_context ($max_ctx)",
+                    }
+                }
+            } else {
+                req_max
+            }
+
+            // Compile optional in-process pkg/grammar session
+            let want_grammar = !(req.grammar is .None)
+            let gram_sess: Option<strata_blood.engine.GrammarSession> = if want_grammar {
+                let vh = ensure_grammar_vocab(mut s)
+                let compiled = strata_blood.engine.GrammarSession.compile(vh, req.grammar)
+                if compiled is .None {
+                    fail strata_blood.engine.EngineError { kind: .GrammarFailed, message: "failed to compile constrained grammar" }
+                }
+                compiled
+            } else {
+                .None
+            }
+            let use_mask: bool = gram_sess is .Some(_)
+
+            let creq = empty_gen_request()
+            let fl: u32 = if req.keep_ckpt { STRATA_GEN_CKPT } else { 0u32 }
+            creq.flags = if use_mask { fl | STRATA_GEN_MASK } else { fl }
+            creq.max_new = eff_max.to_i32()
+            creq.top_k = req.sampling.top_k
+            creq.temperature = req.sampling.temperature
+            creq.top_p = req.sampling.top_p
+            creq.min_p = req.sampling.min_p
+            creq.penalty_repeat = req.sampling.repeat_penalty
+            creq.penalty_freq = req.sampling.frequency_penalty
+            creq.penalty_present = req.sampling.presence_penalty
+            creq.penalty_last_n = req.sampling.penalty_last_n
+            creq.logprobs = req.top_logprobs
+            creq.seed = req.sampling.seed
+            creq.hold_tokens = req.hold_tokens
+            creq.hold_token_id = if req.hold_tokens > 0i64 { s.tok_info.think_close_id } else { -1i32 }
+
+            let raw_biases: Vec<StrataLogitBiasRaw> = Vec.with_capacity<StrataLogitBiasRaw>(req.logit_biases.len())
+            for b in req.logit_biases {
+                raw_biases.push(StrataLogitBiasRaw { token_id: b.token_id, bias: b.bias })
+            }
+            let rc: i32 = provide { std.mem.Arena } {
+                let draft_cs = std.ffi.CStr.from_str(req.draft_override) catch {
+                    _ => std.ffi.CStr.from_str("") catch { _ => fail strata_blood.engine.EngineError { kind: .Internal, message: "bad draft override" } }
+                }
+                StrataDlSys.gen_start(
+                    s.runner_h,
+                    s.eng_h,
+                    creq,
+                    prompt_ids,
+                    prompt_ids.len().to_i64(),
+                    raw_biases,
+                    raw_biases.len().to_i32(),
+                    req.allowed_tokens,
+                    req.allowed_tokens.len().to_i32(),
+                    draft_cs,
+                    if use_mask { 1i32 } else { 0i32 },
+                )
+            }
+            if rc != STRATA_OK {
+                if gram_sess is .Some(gs) { gs.close() }
+                fail strata_blood.engine.EngineError { kind: .Internal, message: "strata_dl_gen_start failed ($rc)" }
+            }
+
+            let fid = s.next_flight_id
+            s.next_flight_id += 1u64
+            let mask_words: u64 = match gram_sess {
+                .Some(gs) => gs.mask_words.to_u64()
+                .None => 0u64
+            }
+            let lp_init: Vec<StrataTokenLogprobRaw> = Vec.with_capacity<StrataTokenLogprobRaw>(STRATA_MAX_WINDOW_TOKS)
+            for _ in 0u64..STRATA_MAX_WINDOW_TOKS { lp_init.push(empty_logprob()) }
+            s.flight = .Some(ActiveLiveFlight {
+                id: fid,
+                grammar: gram_sess,
+                in_reasoning: req.enable_thinking,
+                has_grammar: use_mask,
+                mask_buf: if use_mask { Vec.filled<u32>(mask_words * STRATA_MAX_WINDOW_TOKS, 0u32) } else { [] },
+                forced_after_think: req.forced_after_think.clone(),
+                want_logprobs: req.top_logprobs >= 0i32,
+                top_logprobs: req.top_logprobs,
+                prompt_tokens: prompt_ids.len().to_u32(),
+                emitted_tokens: 0u32,
+                draft_windows: 0u64,
+                utf8_carry: std.bytes.Bytes.with_capacity(128u64),
+                tok_buf: Vec.filled<i32>(STRATA_MAX_WINDOW_TOKS, 0i32),
+                lp_buf: move lp_init,
+                mask_meta: [0i32; 3],
+            })
+            fid
+        }
+    }
+
+    fn next_step(handle: u64) -> strata_blood.engine.StepEvent {
+        state.with { mut s =>
+            let .Some(fl) = std.mem.take(mut s.flight) else {
+                return .Failed { message: "unknown flight handle" }
+            }
+            if fl.id != handle {
+                s.flight = .Some(move fl)
+                return .Failed { message: "flight handle mismatch" }
+            }
+
+            loop {
+                let n_toks = I32Cell { value: 0i32 }
+                let has_lps = I32Cell { value: 0i32 }
+                let res = empty_gen_result()
+                let poll_rc = StrataDlSys.gen_poll(
+                    s.runner_h,
+                    2u32,
+                    mut fl.tok_buf,
+                    mut fl.lp_buf,
+                    STRATA_MAX_WINDOW_TOKS.to_i32(),
+                    mut n_toks,
+                    mut has_lps,
+                    mut fl.mask_meta,
+                    mut res,
+                )
+
+                if poll_rc == POLL_NEED_MASK {
+                    // In-process speculative grammar bitmask rendezvous
+                    let n_drafts: u64 = if fl.mask_meta[0u64] > 0i32 { fl.mask_meta[0u64].to_u64() } else { 0u64 }
+                    let max_rows: u64 = if fl.mask_meta[1u64] > 0i32 { fl.mask_meta[1u64].to_u64() } else { 1u64 }
+                    let mwords: u64 = if fl.mask_meta[2u64] > 0i32 { fl.mask_meta[2u64].to_u64() } else { 0u64 }
+
+                    if fl.in_reasoning {
+                        // Unmasked free window during thinking, cut cleanly on </think>!
+                        let cuts: [i32; 1] = [s.tok_info.think_close_id]
+                        let n_cut: i32 = if s.tok_info.think_close_id >= 0i32 { 1i32 } else { 0i32 }
+                        let _ = StrataDlSys.gen_supply_mask(s.runner_h, fl.mask_buf, 0i32, cuts, n_cut, 0i32)
+                    } else if fl.grammar is .Some(gs) && mwords > 0u64 {
+                        let need = max_rows * mwords
+                        if fl.mask_buf.len() < need {
+                            fl.mask_buf = Vec.filled<u32>(need, 0u32)
+                        }
+                        let row0 = fl.mask_buf.items.slice_mut(0u64, mwords)
+                        let _ = gs.fill_bitmask(mut row0)
+                        let rows_filled: u64 = 1u64
+                        let pushed: u32 = 0u32
+                        let d_lim: u64 = if n_drafts + 1u64 < max_rows { n_drafts } else { max_rows - 1u64 }
+                        for d in 0u64..d_lim {
+                            if !gs.accept_token(fl.tok_buf[d]) {
+                                break
+                            }
+                            pushed += 1u32
+                            let r_off = rows_filled * mwords
+                            let r_sl = fl.mask_buf.items.slice_mut(r_off, r_off + mwords)
+                            let _ = gs.fill_bitmask(mut r_sl)
+                            rows_filled += 1u64
+                        }
+                        gs.rollback(pushed)
+                        let no_cut: [i32; 1] = [0i32]
+                        let _ = StrataDlSys.gen_supply_mask(s.runner_h, fl.mask_buf, rows_filled.to_i32(), no_cut, 0i32, 0i32)
+                    } else {
+                        let no_cut: [i32; 1] = [0i32]
+                        let _ = StrataDlSys.gen_supply_mask(s.runner_h, fl.mask_buf, 0i32, no_cut, 0i32, 0i32)
+                    }
+                    continue
+                }
+
+                if poll_rc == POLL_TOKENS {
+                    let count: u64 = if n_toks.value > 0i32 { n_toks.value.to_u64() } else { 0u64 }
+                    fl.emitted_tokens += count.to_u32()
+                    fl.draft_windows += 1u64
+                    let last_id: i32 = if count > 0u64 { fl.tok_buf[count - 1u64] } else { -1i32 }
+                    for i in 0u64..count {
+                        let tid = fl.tok_buf[i]
+                        // Update grammar matcher after thinking closes
+                        if fl.has_grammar {
+                            if fl.in_reasoning {
+                                if tid == s.tok_info.think_close_id {
+                                    fl.in_reasoning = false
+                                }
+                            } else if fl.grammar is .Some(gs) {
+                                let _ = gs.accept_token(tid)
+                            }
+                        }
+                        // Emit PUA control marks for dedicated special tokens (`by_id = true`)
+                        if tid == s.tok_info.think_open_id && s.tok_info.think_open_id >= 0i32 {
+                            fl.utf8_carry.push_bytes(strata_blood.engine.CTRL_MARK_THINK_OPEN)
+                        } else if tid == s.tok_info.think_close_id && s.tok_info.think_close_id >= 0i32 {
+                            fl.utf8_carry.push_bytes(strata_blood.engine.CTRL_MARK_THINK_CLOSE)
+                        } else if tid == s.tok_info.tool_call_open_id && s.tok_info.tool_call_open_id >= 0i32 {
+                            fl.utf8_carry.push_bytes(strata_blood.engine.CTRL_MARK_CALL_OPEN)
+                        } else if tid == s.tok_info.tool_call_close_id && s.tok_info.tool_call_close_id >= 0i32 {
+                            fl.utf8_carry.push_bytes(strata_blood.engine.CTRL_MARK_CALL_CLOSE)
+                        } else {
+                            tok_piece_bytes_into(s.tab, s.tok_h, tid, mut s.piece_scratch, mut fl.utf8_carry)
+                        }
+                    }
+                    let txt = drain_complete_utf8(mut fl.utf8_carry)
+                    let lp_json = if fl.want_logprobs && has_lps.value != 0i32 && count > 0u64 {
+                        format_window_logprobs_json(s.tab, s.tok_h, fl.lp_buf, count, mut s.piece_scratch)
+                    } else {
+                        ""
+                    }
+                    s.flight = .Some(move fl)
+                    return .Token {
+                        token_id: last_id,
+                        text: txt,
+                        token_count: count.to_u32(),
+                        draft_len: count.to_u32(),
+                        logprobs_json: lp_json,
+                    }
+                }
+
+                if poll_rc == POLL_DONE {
+                    // Flush any final partial UTF-8 bytes
+                    let tail = if fl.utf8_carry.len() > 0u64 {
+                        let s_tail = std.text.from_utf8_lossy(fl.utf8_carry.view_of())
+                        fl.utf8_carry.clear()
+                        s_tail
+                    } else {
+                        ""
+                    }
+                    let _ = tail
+                    let dw = fl.draft_windows
+                    if fl.grammar is .Some(gs) {
+                        gs.close()
+                        fl.grammar = .None
+                    }
+                    s.flight = .Some(move fl)
+                    let fr_raw = cbuf_to_str(res.finish_reason)
+                    let err_msg = cbuf_to_str(res.error_msg)
+                    if res.finish_code == STRATA_FINISH_ERROR || res.finish_code == STRATA_FINISH_NONFINITE {
+                        return .Failed { message: if err_msg.is_empty() { "engine generation failed" } else { err_msg } }
+                    }
+                    let fr: str = if !fr_raw.is_empty() {
+                        fr_raw
+                    } else if res.finish_code == STRATA_FINISH_LENGTH {
+                        "length"
+                    } else {
+                        "stop"
+                    }
+                    return .Done {
+                        finish_reason: fr,
+                        prompt_tokens: if res.prompt_n > 0i64 { res.prompt_n.to_u32() } else { 0u32 },
+                        completion_tokens: if res.produced_n > 0i64 { res.produced_n.to_u32() } else { 0u32 },
+                        prompt_ms: res.prompt_ms,
+                        decode_ms: res.decode_ms,
+                        reused_tokens: if res.reused_n > 0i64 { res.reused_n.to_u32() } else { 0u32 },
+                        expert_hits: res.expert_hits,
+                        expert_lookups: res.expert_lookups,
+                        expert_offloaded: res.offloaded,
+                        expert_file_reads: res.file_reads,
+                        drafts_offered: if res.draft_offered > 0i64 { res.draft_offered.to_u64() } else { 0u64 },
+                        drafts_accepted: if res.draft_accepted > 0i64 { res.draft_accepted.to_u64() } else { 0u64 },
+                        draft_windows: dw,
+                    }
+                }
+
+                // POLL_PENDING: return Pending so Blood HTTP server yields and serves other requests
+                s.flight = .Some(move fl)
+                return .Pending
+            }
+        }
+    }
+
+    fn cancel(handle: u64) {
+        state.with { s =>
+            if s.flight is .Some(fl) && fl.id == handle {
+                StrataDlSys.gen_cancel(s.runner_h)
+            }
+        }
+    }
+
+    fn release(handle: u64) {
+        state.with { mut s =>
+            if std.mem.take(mut s.flight) is .Some(fl) {
+                if fl.id == handle {
+                    StrataDlSys.gen_cancel(s.runner_h)
+                    StrataDlSys.gen_wait_idle(s.runner_h)
+                    if fl.grammar is .Some(gs) {
+                        gs.close()
+                    }
+                } else {
+                    s.flight = .Some(move fl)
+                }
+            }
+        }
+    }
+}

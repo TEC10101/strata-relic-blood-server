@@ -1,0 +1,15 @@
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+.blood/
+blood-cache/
+logs/
+*.local.json
+*.bak
+*.tmp
+__pycache__/
+*.pyc

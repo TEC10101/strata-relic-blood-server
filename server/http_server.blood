@@ -1,0 +1,2218 @@
+namespace strata_blood.server
+
+// Route IDs
+priv const ROUTE_HEALTH: u32 = 1u32
+priv const ROUTE_API_HEALTH: u32 = 2u32
+priv const ROUTE_STATUS: u32 = 3u32
+priv const ROUTE_V1_STATUS: u32 = 4u32
+priv const ROUTE_V1_TELEMETRY: u32 = 5u32
+priv const ROUTE_METRICS: u32 = 6u32
+priv const ROUTE_METRICS_PROM: u32 = 7u32
+priv const ROUTE_PROPS: u32 = 8u32
+priv const ROUTE_SLOTS: u32 = 9u32
+priv const ROUTE_SLOT_ACTION: u32 = 10u32
+priv const ROUTE_MODELS: u32 = 11u32
+priv const ROUTE_MODELS_ALT: u32 = 12u32
+priv const ROUTE_MODEL_GET: u32 = 13u32
+priv const ROUTE_MODEL_GET_ALT: u32 = 14u32
+priv const ROUTE_SETTINGS_GET: u32 = 15u32
+priv const ROUTE_SETTINGS_POST: u32 = 16u32
+priv const ROUTE_CONFIG_GET: u32 = 17u32
+priv const ROUTE_CONFIG_POST: u32 = 18u32
+priv const ROUTE_MCP: u32 = 19u32
+priv const ROUTE_API_REQUESTS: u32 = 20u32
+priv const ROUTE_API_EXPERT_HEAT: u32 = 21u32
+priv const ROUTE_LOAD: u32 = 22u32
+priv const ROUTE_V1_LOAD: u32 = 23u32
+priv const ROUTE_UNLOAD: u32 = 24u32
+priv const ROUTE_V1_UNLOAD: u32 = 25u32
+priv const ROUTE_V1_VRAM: u32 = 26u32
+priv const ROUTE_CHAT: u32 = 27u32
+priv const ROUTE_COMPLETIONS: u32 = 28u32
+priv const ROUTE_COMPLETION_RAW: u32 = 29u32
+priv const ROUTE_RESPONSES: u32 = 30u32
+priv const ROUTE_MESSAGES: u32 = 31u32
+priv const ROUTE_MESSAGES_V1V1: u32 = 32u32
+priv const ROUTE_MESSAGES_COUNT: u32 = 33u32
+priv const ROUTE_TOKENIZE: u32 = 34u32
+priv const ROUTE_V1_TOKENIZE: u32 = 35u32
+priv const ROUTE_DETOKENIZE: u32 = 36u32
+priv const ROUTE_V1_DETOKENIZE: u32 = 37u32
+priv const ROUTE_APPLY_TEMPLATE: u32 = 38u32
+priv const ROUTE_INDEX: u32 = 39u32
+priv const ROUTE_API_MONITOR: u32 = 40u32
+priv const ROUTE_WEB_FILE: u32 = 41u32
+priv const ROUTE_WEB_LOCALES: u32 = 42u32
+priv const ROUTE_WEB_VENDOR_1: u32 = 43u32
+priv const ROUTE_WEB_VENDOR_2: u32 = 44u32
+priv const ROUTE_FONTS: u32 = 45u32
+priv const ROUTE_OPT_CHAT: u32 = 46u32
+priv const ROUTE_OPT_COMP: u32 = 47u32
+priv const ROUTE_OPT_RESP: u32 = 48u32
+priv const ROUTE_OPT_MSG: u32 = 49u32
+priv const ROUTE_OPT_MSG_V1V1: u32 = 50u32
+priv const ROUTE_OPT_MODELS: u32 = 51u32
+priv const ROUTE_OPT_APPLY: u32 = 52u32
+priv const ROUTE_OPT_TOK: u32 = 53u32
+priv const ROUTE_OPT_DETOK: u32 = 54u32
+
+priv const TOOL_ARG_CHUNK_BYTES: u64 = 8_192u64
+priv const PULL_MAX_EMIT_BYTES: u64 = 32_768u64
+priv const MAX_WAITING: u64 = 64u64
+priv const WAIT_BEAT_NS: u64 = 5_000_000_000u64
+
+@derive(Copy, Eq)
+priv enum AnthBlockKind {
+    None
+    Thinking
+    Text
+    ToolUse
+}
+
+priv struct StreamEmitState {
+    flight_id: u64
+    kind: ApiKind
+    req_id_str: str
+    path: str
+    model: str
+    created: u64
+    include_usage: bool
+    openai_chunk_prefix: std.bytes.Bytes
+    tool_index: u64
+    anth_block_idx: u64
+    anth_open_kind: AnthBlockKind
+    anth_used_tool: bool
+    resp_output_idx: u64
+    resp_open_kind: AnthBlockKind
+}
+
+priv struct ActiveFlight {
+    request_id: u64
+    engine_handle: u64
+    is_stream: bool
+    sent_header: bool
+    started_ns: u64
+    first_token_ns: u64
+    got_first_token: bool
+    prompt_tokens_est: u32
+    emit: StreamEmitState
+    tools: Vec<strata_blood.chat.ToolDef>
+    parser: strata_blood.chat.StreamOutputParser
+    stop_matcher: strata_blood.chat.StopMatcher
+    want_logprobs: bool
+    lp_buf: std.bytes.Bytes
+    mon_output: std.bytes.Bytes
+    mon_reasoning: std.bytes.Bytes
+    mon_tools: Vec<MonitorToolCall>
+    pending_sse: std.bytes.Bytes
+    pending_sse_pos: u64
+    pending_done: bool
+    last_beat_ns: u64
+}
+
+priv struct WaitingRequest {
+    fid: u64
+    request_id: u64
+    begin: BeginReqInfo
+    gen: strata_blood.engine.GenRequest
+    beat_ns: u64
+}
+
+priv struct ServerMetrics {
+    registry: metrics.Registry
+    requests_total: metrics.Counter
+    prompt_tokens_total: metrics.Counter
+    completion_tokens_total: metrics.Counter
+    active_streams: metrics.Gauge
+    ttft_seconds: metrics.Histogram
+}
+
+priv fn init_metrics() -> ServerMetrics {
+    let reg = metrics.Registry.new()
+    let reqs = reg.counter("strata_requests_total", "Total inference API requests served") ?? metrics.Counter.new()
+    let ptoks = reg.counter("strata_prompt_tokens_total", "Total prompt tokens processed") ?? metrics.Counter.new()
+    let ctoks = reg.counter("strata_completion_tokens_total", "Total completion tokens generated") ?? metrics.Counter.new()
+    let active = reg.gauge("strata_active_streams", "Currently active requests") ?? metrics.Gauge.new()
+    let buckets: [f64; 8] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]
+    let ttft = reg.histogram("strata_ttft_seconds", "Time to first token in seconds", buckets) ?? metrics.Histogram.with_default_buckets()
+    ServerMetrics {
+        registry: reg,
+        requests_total: reqs,
+        prompt_tokens_total: ptoks,
+        completion_tokens_total: ctoks,
+        active_streams: active,
+        ttft_seconds: ttft,
+    }
+}
+
+priv fn close_metrics(move m: ServerMetrics) {
+    metrics.Registry.close(move m.registry)
+    metrics.Counter.close(move m.requests_total)
+    metrics.Counter.close(move m.prompt_tokens_total)
+    metrics.Counter.close(move m.completion_tokens_total)
+    metrics.Gauge.close(move m.active_streams)
+    metrics.Histogram.close(move m.ttft_seconds)
+}
+
+priv struct ServerState {
+    cfg: strata_blood.ffi.StrataRunConfig
+    shared: SharedSettings
+    next_flight_id: u64
+    flights: std.SecureMap<u64, std.Box<ActiveFlight>>
+    req_to_flight: std.SecureMap<u64, u64>
+    waiting: Vec<WaitingRequest>
+    m: ServerMetrics
+    ui: UiTelemetryState
+    wake: Option<http.ServerHandle>
+}
+
+pub linear struct ServerRuntime {
+    priv inner: std.sync.Shared<std.sync.Mutex<ServerState>>
+}
+
+priv fn unix_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn unix_now_sec() -> u64 needs { std.sys.Clock } {
+    unix_now_ms() / 1000u64
+}
+
+pub fn ServerRuntime.new(move cfg: strata_blood.ffi.StrataRunConfig) -> ServerRuntime needs {
+    std.sys.Random,
+    std.sys.Clock,
+} fails { std.sys.IoError } {
+    let flights = std.SecureMap.new<u64, std.Box<ActiveFlight>>()?
+    let req_map = std.SecureMap.new<u64, u64>()?
+    let now_sec = unix_now_sec()
+    let st = ServerState {
+        cfg,
+        shared: SharedSettings {},
+        next_flight_id: 1u64,
+        flights,
+        req_to_flight: req_map,
+        waiting: [],
+        m: init_metrics(),
+        ui: init_ui_telemetry(now_sec),
+        wake: .None,
+    }
+    ServerRuntime { inner: std.sync.Shared.new_mutex(move st) }
+}
+
+pub fn ServerRuntime.share(rt: ServerRuntime) -> ServerRuntime {
+    ServerRuntime { inner: std.sync.Shared.share(rt.inner) }
+}
+
+pub fn ServerRuntime.release(move rt: ServerRuntime) {
+    let ServerRuntime { inner } = move rt
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        let ServerState { m, wake, .. } = move st
+        close_metrics(move m)
+        match move wake {
+            .Some(h) => http.ServerHandle.release(move h)
+            .None => ()
+        }
+    }
+}
+
+pub fn ServerRuntime.attach_wake(rt: ServerRuntime, move handle: http.ServerHandle) {
+    let old = std.sync.Shared.with_mutex(rt.inner) { mut st => std.mem.replace(mut st.wake, .Some(move handle)) }
+    match move old {
+        .Some(h) => http.ServerHandle.release(move h)
+        .None => ()
+    }
+}
+
+priv fn yield_pull(rt: ServerRuntime) -> http.PullStep {
+    let handle: Option<http.ServerHandle> = std.sync.Shared.with_mutex(rt.inner) { st =>
+        if st.wake is .Some(h) { .Some(h.share()) } else { .None }
+    }
+    match move handle {
+        .Some(h) => {
+            h.wake()
+            http.ServerHandle.release(move h)
+            .Wait
+        }
+        .None => .More
+    }
+}
+
+priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let post_plan = http.BodyPlan.Buffer { max_bytes: .Some(33_554_432u64) }
+    let ctrl_plan = http.BodyPlan.Buffer { max_bytes: .Some(65_536u64) }
+
+    // Health, status, telemetry, metrics, props, slots, models
+    b.add_with_plan(.Get, "/health", ROUTE_HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/api/health", ROUTE_API_HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/status", ROUTE_STATUS, .Discard)?
+    b.add_with_plan(.Get, "/v1/status", ROUTE_V1_STATUS, .Discard)?
+    b.add_with_plan(.Get, "/v1/telemetry", ROUTE_V1_TELEMETRY, .Discard)?
+    b.add_with_plan(.Get, "/metrics", ROUTE_METRICS, .Discard)?
+    b.add_with_plan(.Get, "/metrics/prometheus", ROUTE_METRICS_PROM, .Discard)?
+    b.add_with_plan(.Get, "/props", ROUTE_PROPS, .Discard)?
+    b.add_with_plan(.Get, "/slots", ROUTE_SLOTS, .Discard)?
+    b.add_with_plan(.Post, "/slots/{id}", ROUTE_SLOT_ACTION, ctrl_plan)?
+    b.add_with_plan(.Get, "/v1/models", ROUTE_MODELS, .Discard)?
+    b.add_with_plan(.Get, "/models", ROUTE_MODELS_ALT, .Discard)?
+    b.add_with_plan(.Get, "/v1/models/{id}", ROUTE_MODEL_GET, .Discard)?
+    b.add_with_plan(.Get, "/models/{id}", ROUTE_MODEL_GET_ALT, .Discard)?
+
+    // WebUI settings, config, MCP, monitor, expert heat
+    b.add_with_plan(.Get, "/settings", ROUTE_SETTINGS_GET, .Discard)?
+    b.add_with_plan(.Post, "/settings", ROUTE_SETTINGS_POST, ctrl_plan)?
+    b.add_with_plan(.Get, "/config", ROUTE_CONFIG_GET, .Discard)?
+    b.add_with_plan(.Post, "/config", ROUTE_CONFIG_POST, ctrl_plan)?
+    b.add_with_plan(.Get, "/mcp", ROUTE_MCP, .Discard)?
+    b.add_with_plan(.Get, "/api/requests", ROUTE_API_REQUESTS, .Discard)?
+    b.add_with_plan(.Get, "/api/expert-heat", ROUTE_API_EXPERT_HEAT, .Discard)?
+
+    // Engine lifecycle & VRAM
+    b.add_with_plan(.Post, "/load", ROUTE_LOAD, ctrl_plan)?
+    b.add_with_plan(.Post, "/v1/load", ROUTE_V1_LOAD, ctrl_plan)?
+    b.add_with_plan(.Post, "/unload", ROUTE_UNLOAD, ctrl_plan)?
+    b.add_with_plan(.Post, "/v1/unload", ROUTE_V1_UNLOAD, ctrl_plan)?
+    b.add_with_plan(.Post, "/v1/vram", ROUTE_V1_VRAM, ctrl_plan)?
+
+    // Inference & tokenizer endpoints
+    b.add_with_plan(.Post, "/v1/chat/completions", ROUTE_CHAT, post_plan)?
+    b.add_with_plan(.Post, "/v1/completions", ROUTE_COMPLETIONS, post_plan)?
+    b.add_with_plan(.Post, "/completion", ROUTE_COMPLETION_RAW, post_plan)?
+    b.add_with_plan(.Post, "/v1/responses", ROUTE_RESPONSES, post_plan)?
+    b.add_with_plan(.Post, "/v1/messages", ROUTE_MESSAGES, post_plan)?
+    b.add_with_plan(.Post, "/v1/v1/messages", ROUTE_MESSAGES_V1V1, post_plan)?
+    b.add_with_plan(.Post, "/v1/messages/count_tokens", ROUTE_MESSAGES_COUNT, post_plan)?
+    b.add_with_plan(.Post, "/tokenize", ROUTE_TOKENIZE, post_plan)?
+    b.add_with_plan(.Post, "/v1/tokenize", ROUTE_V1_TOKENIZE, post_plan)?
+    b.add_with_plan(.Post, "/detokenize", ROUTE_DETOKENIZE, post_plan)?
+    b.add_with_plan(.Post, "/v1/detokenize", ROUTE_V1_DETOKENIZE, post_plan)?
+    b.add_with_plan(.Post, "/apply-template", ROUTE_APPLY_TEMPLATE, post_plan)?
+
+    // Static Strata WebUI shell & assets
+    b.add_with_plan(.Get, "/", ROUTE_INDEX, .Discard)?
+    b.add_with_plan(.Get, "/api-monitor", ROUTE_API_MONITOR, .Discard)?
+    b.add_with_plan(.Get, "/web/locales/{file}", ROUTE_WEB_LOCALES, .Discard)?
+    b.add_with_plan(.Get, "/web/vendor/{dir}/{file}", ROUTE_WEB_VENDOR_2, .Discard)?
+    b.add_with_plan(.Get, "/web/vendor/{file}", ROUTE_WEB_VENDOR_1, .Discard)?
+    b.add_with_plan(.Get, "/web/{file}", ROUTE_WEB_FILE, .Discard)?
+    b.add_with_plan(.Get, "/fonts/{file}", ROUTE_FONTS, .Discard)?
+
+    // CORS preflight
+    b.add_with_plan(.Options, "/v1/chat/completions", ROUTE_OPT_CHAT, .Discard)?
+    b.add_with_plan(.Options, "/v1/completions", ROUTE_OPT_COMP, .Discard)?
+    b.add_with_plan(.Options, "/v1/responses", ROUTE_OPT_RESP, .Discard)?
+    b.add_with_plan(.Options, "/v1/messages", ROUTE_OPT_MSG, .Discard)?
+    b.add_with_plan(.Options, "/v1/v1/messages", ROUTE_OPT_MSG_V1V1, .Discard)?
+    b.add_with_plan(.Options, "/v1/models", ROUTE_OPT_MODELS, .Discard)?
+    b.add_with_plan(.Options, "/apply-template", ROUTE_OPT_APPLY, .Discard)?
+    b.add_with_plan(.Options, "/tokenize", ROUTE_OPT_TOK, .Discard)?
+    b.add_with_plan(.Options, "/detokenize", ROUTE_OPT_DETOK, .Discard)?
+}
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn api_error_response(err: ApiError) -> http.Response {
+    json_response(err.status, format_error_json(err.code, err.message))
+}
+
+priv fn safe_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    if seg == "." || seg == ".." || seg.contains("..") || seg.contains("/") || seg.contains("\\") {
+        return false
+    }
+    let b: [u8] = seg
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 { return false }
+    }
+    true
+}
+
+priv fn guess_mime(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json; charset=utf-8" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".webp") { return "image/webp" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".woff") { return "font/woff" }
+    if path.ends_with(".ttf") { return "font/ttf" }
+    "application/octet-stream"
+}
+
+priv fn serve_web_file(web_dir: str, parts: [str], cache_ctrl: str) -> http.Response needs { std.sys.Fs } {
+    if web_dir.is_empty() {
+        return json_response(404u16, format_error_json("not_found", "static web UI disabled (pass --web-dir)"))
+    }
+    let full = web_dir.clone()
+    for seg in parts {
+        if !safe_segment(seg) {
+            return json_response(400u16, format_error_json("invalid_path", "invalid path segment"))
+        }
+        full = std.path.join(full, seg)
+    }
+    match try std.sys.Fs.read(full) {
+        .Ok(bytes) => {
+            let res = http.Response.bytes(200u16, move bytes).with_content_type(guess_mime(full))
+            if cache_ctrl.is_empty() { res } else { res.with_header("Cache-Control", cache_ctrl) }
+        }
+        .Err(_) => json_response(404u16, format_error_json("not_found", "asset not found"))
+    }
+}
+
+priv fn query_param(req: http.Request, key: str) -> Option<str> {
+    let qbytes = req.query()
+    if qbytes.len() == 0u64 { return .None }
+    let qstr = std.text.from_utf8_lossy(qbytes)
+    let pairs = (try http.parse_query_pairs(qstr)).ok() ?? []
+    for pair in pairs {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn check_auth(req: http.Request, api_key: str) -> bool {
+    if api_key.is_empty() { return true }
+    if req.header("authorization") is .Some(auth) {
+        if auth.starts_with("Bearer ") {
+            let ab: [u8] = auth
+            let tok = std.text.from_utf8_lossy(ab[7u64..ab.len()])
+            if tok.trim() == api_key { return true }
+        }
+    }
+    if req.header("x-api-key") is .Some(xk) {
+        if xk.trim() == api_key { return true }
+    }
+    false
+}
+
+priv fn check_model_strict(asked: str, info: strata_blood.engine.ModelInfo, aliases: [str], strict: bool) -> bool {
+    if !strict || asked.is_empty() || asked == info.model_id { return true }
+    for al in aliases {
+        if asked == al { return true }
+    }
+    false
+}
+
+priv fn api_kind_name(k: ApiKind) -> str {
+    match k {
+        .OpenAiChat | .OpenAiCompletion => "openai"
+        .OpenAiResponses => "responses"
+        .AnthropicMessages => "anthropic"
+    }
+}
+
+priv fn route_path_label(route_id: u32) -> str {
+    match route_id {
+        ROUTE_CHAT => "/v1/chat/completions"
+        ROUTE_COMPLETIONS => "/v1/completions"
+        ROUTE_COMPLETION_RAW => "/completion"
+        ROUTE_RESPONSES => "/v1/responses"
+        ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => "/v1/messages"
+        _ => "/v1/chat/completions"
+    }
+}
+
+priv fn grammar_format_label(g: strata_blood.engine.GrammarSpec) -> str {
+    match g {
+        .None => ""
+        .JsonObject => "json_object"
+        .JsonSchema { .. } => "json_schema"
+        .Regex { .. } => "regex"
+        .Ebnf { .. } => "ebnf"
+    }
+}
+
+priv fn next_utf8_bytes_chunk_end(buf: [u8], start: u64, max_bytes: u64) -> u64 {
+    let n = buf.len()
+    if start >= n { return n }
+    let target = if start + max_bytes < n { start + max_bytes } else { n }
+    if target >= n { return n }
+    let cut = target
+    while cut > start && (buf[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    if cut > start { return cut }
+    let fwd = start + 1u64
+    while fwd < n && (buf[fwd] & 0xC0u8) == 0x80u8 { fwd += 1u64 }
+    fwd
+}
+
+priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    if dst.len() >= MONITOR_TEXT_CAP { return }
+    let rem = MONITOR_TEXT_CAP - dst.len()
+    let n = if src.len() <= rem { src.len() } else { rem }
+    if n > 0u64 { dst.push_bytes(src[0u64..n]) }
+}
+
+priv fn map_anthropic_stop(finish_reason: str, used_tool: bool, stop_hit: bool) -> str {
+    if stop_hit { return "stop_sequence" }
+    if used_tool && finish_reason == "stop" { return "tool_use" }
+    if finish_reason == "length" { return "max_tokens" }
+    "end_turn"
+}
+
+priv fn sse_head() -> http.ResponseHead {
+    let h = http.ResponseHead.new(200u16)
+    let _: () = h.headers.set("Content-Type", "text/event-stream; charset=utf-8") ?? ()
+    let _: () = h.headers.set("Cache-Control", "no-cache") ?? ()
+    h
+}
+
+priv fn json_head() -> http.ResponseHead {
+    let h = http.ResponseHead.new(200u16)
+    let _: () = h.headers.set("Content-Type", "application/json; charset=utf-8") ?? ()
+    h
+}
+
+priv fn next_request_id(mut st: ServerState, kind: ApiKind) -> (u64, str) {
+    let id = st.next_flight_id
+    st.next_flight_id += 1u64
+    let id_str: str = match kind {
+        .OpenAiChat => "chatcmpl-$id"
+        .OpenAiCompletion => "cmpl-$id"
+        .OpenAiResponses => "resp_$id"
+        .AnthropicMessages => "msg_$id"
+    }
+    (id, id_str)
+}
+
+priv fn write_openai_text_chunked(mut dst: std.bytes.Bytes, fl: StreamEmitState, is_reasoning: bool, data: [u8]) {
+    let prefix = fl.openai_chunk_prefix.view_of()
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let next_end = next_utf8_bytes_chunk_end(data, pos, TOOL_ARG_CHUNK_BYTES)
+        let piece = data[pos..next_end]
+        if is_reasoning {
+            write_openai_chat_sse_delta_prefixed(mut dst, prefix, false, b"", piece, b"")
+        } else {
+            write_openai_chat_sse_delta_prefixed(mut dst, prefix, false, piece, b"", b"")
+        }
+        pos = next_end
+    }
+}
+
+priv fn write_anthropic_text_chunked(mut dst: std.bytes.Bytes, block_idx: u64, delta_type: [u8], field_name: [u8], data: [u8]) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let next_end = next_utf8_bytes_chunk_end(data, pos, TOOL_ARG_CHUNK_BYTES)
+        write_anthropic_sse_delta(mut dst, block_idx, delta_type, field_name, data[pos..next_end])
+        pos = next_end
+    }
+}
+
+priv fn emit_parsed_channel_to_sse(
+    mut emit: StreamEmitState,
+    tools: [strata_blood.chat.ToolDef],
+    ch: strata_blood.chat.ChannelKind,
+    sl: [u8],
+    lp_json: [u8],
+    mut out: std.bytes.Bytes,
+    mut pending_sse: std.bytes.Bytes,
+    pending_sse_pos: u64,
+    mut mon_output: std.bytes.Bytes,
+    mut mon_reasoning: std.bytes.Bytes,
+    mut mon_tools: Vec<MonitorToolCall>,
+) {
+    let use_pend = pending_sse_pos < pending_sse.len() || sl.len() > TOOL_ARG_CHUNK_BYTES
+    match emit.kind {
+        .OpenAiChat => {
+            match ch {
+                .Reasoning => {
+                    push_capped_bytes(mut mon_reasoning, sl)
+                    if !use_pend && lp_json.len() > 0u64 {
+                        write_openai_chat_sse_delta_with_logprobs(mut out, emit.openai_chunk_prefix.view_of(), b"", sl, lp_json)
+                    } else if use_pend {
+                        write_openai_text_chunked(mut pending_sse, emit, true, sl)
+                    } else {
+                        write_openai_chat_sse_delta_prefixed(mut out, emit.openai_chunk_prefix.view_of(), false, b"", sl, b"")
+                    }
+                }
+                .Content => {
+                    push_capped_bytes(mut mon_output, sl)
+                    if !use_pend && lp_json.len() > 0u64 {
+                        write_openai_chat_sse_delta_with_logprobs(mut out, emit.openai_chunk_prefix.view_of(), sl, b"", lp_json)
+                    } else if use_pend {
+                        write_openai_text_chunked(mut pending_sse, emit, false, sl)
+                    } else {
+                        write_openai_chat_sse_delta_prefixed(mut out, emit.openai_chunk_prefix.view_of(), false, sl, b"", b"")
+                    }
+                }
+                .ToolCallJson => {
+                    if strata_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
+                        let cid = "call_${emit.flight_id}_${emit.tool_index}"
+                        let args_b: [u8] = tc.arguments_json
+                        let name_b: [u8] = tc.name
+                        let cid_b: [u8] = cid
+                        let prefix = emit.openai_chunk_prefix.view_of()
+                        let first_end = next_utf8_bytes_chunk_end(args_b, 0u64, TOOL_ARG_CHUNK_BYTES)
+                        if args_b.len() <= TOOL_ARG_CHUNK_BYTES && pending_sse_pos >= pending_sse.len() {
+                            write_openai_chat_sse_tool_call_prefixed(mut out, prefix, emit.tool_index, cid_b, name_b, args_b)
+                        } else {
+                            write_openai_chat_sse_tool_call_prefixed(mut pending_sse, prefix, emit.tool_index, cid_b, name_b, args_b[0u64..first_end])
+                            let pos = first_end
+                            while pos < args_b.len() {
+                                let ne = next_utf8_bytes_chunk_end(args_b, pos, TOOL_ARG_CHUNK_BYTES)
+                                write_openai_chat_sse_tool_call_args_delta_prefixed(mut pending_sse, prefix, emit.tool_index, args_b[pos..ne])
+                                pos = ne
+                            }
+                        }
+                        mon_tools.push(MonitorToolCall { id: cid, name: tc.name, arguments: tc.arguments_json })
+                        emit.tool_index += 1u64
+                    } else {
+                        push_capped_bytes(mut mon_output, sl)
+                        if use_pend {
+                            write_openai_text_chunked(mut pending_sse, emit, false, sl)
+                        } else {
+                            write_openai_chat_sse_delta_prefixed(mut out, emit.openai_chunk_prefix.view_of(), false, sl, b"", b"")
+                        }
+                    }
+                }
+            }
+        }
+        .OpenAiResponses => {
+            match ch {
+                .Reasoning => {
+                    push_capped_bytes(mut mon_reasoning, sl)
+                    if !(emit.resp_open_kind is .Thinking) {
+                        emit.resp_open_kind = .Thinking
+                    }
+                    let item_id = "rs_${emit.resp_output_idx}"
+                    let ib: [u8] = item_id
+                    if use_pend {
+                        write_responses_sse_text_delta(mut pending_sse, ib, emit.resp_output_idx, sl, true)
+                    } else {
+                        write_responses_sse_text_delta(mut out, ib, emit.resp_output_idx, sl, true)
+                    }
+                }
+                .Content => {
+                    push_capped_bytes(mut mon_output, sl)
+                    if emit.resp_open_kind is .Thinking {
+                        emit.resp_output_idx += 1u64
+                        emit.resp_open_kind = .Text
+                    } else if emit.resp_open_kind is .None {
+                        emit.resp_open_kind = .Text
+                    }
+                    let item_id = "msg_${emit.resp_output_idx}"
+                    let ib: [u8] = item_id
+                    if use_pend {
+                        write_responses_sse_text_delta(mut pending_sse, ib, emit.resp_output_idx, sl, false)
+                    } else {
+                        write_responses_sse_text_delta(mut out, ib, emit.resp_output_idx, sl, false)
+                    }
+                }
+                .ToolCallJson => {
+                    if strata_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
+                        if !(emit.resp_open_kind is .None) { emit.resp_output_idx += 1u64 }
+                        emit.resp_open_kind = .ToolUse
+                        let cid = "call_${emit.flight_id}_${emit.tool_index}"
+                        let iid = "fc_${emit.tool_index}"
+                        let cid_b: [u8] = cid
+                        let iid_b: [u8] = iid
+                        let nb: [u8] = tc.name
+                        let ab: [u8] = tc.arguments_json
+                        write_responses_sse_func_call(mut pending_sse, iid_b, emit.resp_output_idx, cid_b, nb, ab)
+                        mon_tools.push(MonitorToolCall { id: cid, name: tc.name, arguments: tc.arguments_json })
+                        emit.tool_index += 1u64
+                        emit.resp_output_idx += 1u64
+                        emit.resp_open_kind = .None
+                    } else {
+                        push_capped_bytes(mut mon_output, sl)
+                        write_responses_sse_text_delta(mut pending_sse, b"msg_0", emit.resp_output_idx, sl, false)
+                    }
+                }
+            }
+        }
+        .AnthropicMessages => {
+            match ch {
+                .Reasoning => {
+                    push_capped_bytes(mut mon_reasoning, sl)
+                    if !(emit.anth_open_kind is .Thinking) {
+                        if !(emit.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                            emit.anth_block_idx += 1u64
+                        }
+                        if use_pend {
+                            write_anthropic_sse_block_start(mut pending_sse, emit.anth_block_idx, b"thinking", b"", b"")
+                        } else {
+                            write_anthropic_sse_block_start(mut out, emit.anth_block_idx, b"thinking", b"", b"")
+                        }
+                        emit.anth_open_kind = .Thinking
+                    }
+                    if use_pend {
+                        write_anthropic_text_chunked(mut pending_sse, emit.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                    } else {
+                        write_anthropic_sse_delta(mut out, emit.anth_block_idx, b"thinking_delta", b"thinking", sl)
+                    }
+                }
+                .Content => {
+                    push_capped_bytes(mut mon_output, sl)
+                    if !(emit.anth_open_kind is .Text) {
+                        if !(emit.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                            emit.anth_block_idx += 1u64
+                        }
+                        if use_pend {
+                            write_anthropic_sse_block_start(mut pending_sse, emit.anth_block_idx, b"text", b"", b"")
+                        } else {
+                            write_anthropic_sse_block_start(mut out, emit.anth_block_idx, b"text", b"", b"")
+                        }
+                        emit.anth_open_kind = .Text
+                    }
+                    if use_pend {
+                        write_anthropic_text_chunked(mut pending_sse, emit.anth_block_idx, b"text_delta", b"text", sl)
+                    } else {
+                        write_anthropic_sse_delta(mut out, emit.anth_block_idx, b"text_delta", b"text", sl)
+                    }
+                }
+                .ToolCallJson => {
+                    if strata_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
+                        if !(emit.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                            emit.anth_block_idx += 1u64
+                        }
+                        let cid = "toolu_${emit.flight_id}_${emit.tool_index}"
+                        let cid_b: [u8] = cid
+                        let nb: [u8] = tc.name
+                        let ab: [u8] = tc.arguments_json
+                        write_anthropic_sse_block_start(mut pending_sse, emit.anth_block_idx, b"tool_use", cid_b, nb)
+                        write_anthropic_text_chunked(mut pending_sse, emit.anth_block_idx, b"input_json_delta", b"partial_json", ab)
+                        write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                        emit.anth_block_idx += 1u64
+                        emit.anth_open_kind = .None
+                        emit.anth_used_tool = true
+                        mon_tools.push(MonitorToolCall { id: cid, name: tc.name, arguments: tc.arguments_json })
+                        emit.tool_index += 1u64
+                    } else {
+                        push_capped_bytes(mut mon_output, sl)
+                        if !(emit.anth_open_kind is .Text) {
+                            if !(emit.anth_open_kind is .None) {
+                                write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                                emit.anth_block_idx += 1u64
+                            }
+                            write_anthropic_sse_block_start(mut pending_sse, emit.anth_block_idx, b"text", b"", b"")
+                            emit.anth_open_kind = .Text
+                        }
+                        write_anthropic_text_chunked(mut pending_sse, emit.anth_block_idx, b"text_delta", b"text", sl)
+                    }
+                }
+            }
+        }
+        .OpenAiCompletion => ()
+    }
+}
+
+priv fn drain_pending_sse(mut pending: std.bytes.Bytes, mut pos: u64, mut out: std.bytes.Bytes) {
+    let total = pending.len()
+    if pos >= total {
+        pending.clear()
+        pos = 0u64
+        return
+    }
+    let rem = total - pos
+    let take = if rem <= PULL_MAX_EMIT_BYTES { rem } else { PULL_MAX_EMIT_BYTES }
+    out.push_bytes(pending.view_range(pos, pos + take))
+    pos += take
+    if pos >= total {
+        pending.clear()
+        pos = 0u64
+    }
+}
+
+priv fn build_whole_json(
+    emit: StreamEmitState,
+    content: [u8],
+    reasoning: [u8],
+    tool_calls: [MonitorToolCall],
+    lp_buf: [u8],
+    want_logprobs: bool,
+    finish_reason: str,
+    stop_hit: Option<str>,
+    prompt_tokens: u32,
+    reused_tokens: u32,
+    completion_tokens: u32,
+    prompt_ms: f64,
+    decode_ms: f64,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64 + content.len() + reasoning.len())
+    let cached_toks: u64 = if reused_tokens < prompt_tokens { reused_tokens.to_u64() } else { prompt_tokens.to_u64() }
+    let pred_tps: f64 = if decode_ms > 0.0 { completion_tokens.to_f64() / (decode_ms / 1000.0) } else { 0.0 }
+    let prompt_tps: f64 = if prompt_ms > 0.0 { prompt_tokens.to_f64() / (prompt_ms / 1000.0) } else { 0.0 }
+
+    match emit.kind {
+        .OpenAiChat => {
+            let eff_finish: str = if tool_calls.len() > 0u64 && finish_reason == "stop" { "tool_calls" } else { finish_reason.clone() }
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, emit.req_id_str)
+            out.push_str(",\"object\":\"chat.completion\",\"created\":")
+            out.push_u64(emit.created)
+            out.push_str(",\"model\":")
+            std.json.push_str(mut out, emit.model)
+            out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+            if content.len() == 0u64 && tool_calls.len() > 0u64 {
+                out.push_str("null")
+            } else {
+                std.json.push_str_bytes(mut out, content)
+            }
+            if reasoning.len() > 0u64 {
+                out.push_str(",\"reasoning_content\":")
+                std.json.push_str_bytes(mut out, reasoning)
+            }
+            if tool_calls.len() > 0u64 {
+                out.push_str(",\"tool_calls\":[")
+                for i in 0u64..tool_calls.len() {
+                    if i > 0u64 { out.push_byte(',') }
+                    let tc = tool_calls[i]
+                    out.push_str("{\"id\":")
+                    std.json.push_str(mut out, tc.id)
+                    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    std.json.push_str(mut out, tc.name)
+                    out.push_str(",\"arguments\":")
+                    std.json.push_str(mut out, tc.arguments)
+                    out.push_str("}}")
+                }
+                out.push_byte(']')
+            }
+            out.push_str("},\"logprobs\":")
+            if want_logprobs {
+                out.push_str("{\"content\":[")
+                out.push_bytes(lp_buf)
+                out.push_str("]}")
+            } else {
+                out.push_str("null")
+            }
+            out.push_str(",\"finish_reason\":")
+            std.json.push_str(mut out, eff_finish)
+            out.push_str("}],\"usage\":{\"prompt_tokens\":")
+            out.push_u64(prompt_tokens.to_u64())
+            out.push_str(",\"completion_tokens\":")
+            out.push_u64(completion_tokens.to_u64())
+            out.push_str(",\"total_tokens\":")
+            out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+            out.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+            out.push_u64(cached_toks)
+            out.push_str("}},\"timings\":{\"prompt_n\":")
+            out.push_u64(prompt_tokens.to_u64())
+            out.push_str(",\"prompt_ms\":")
+            push_f64_1(mut out, prompt_ms)
+            out.push_str(",\"prompt_per_second\":")
+            push_f64_1(mut out, prompt_tps)
+            out.push_str(",\"predicted_n\":")
+            out.push_u64(completion_tokens.to_u64())
+            out.push_str(",\"predicted_ms\":")
+            push_f64_1(mut out, decode_ms)
+            out.push_str(",\"predicted_per_second\":")
+            push_f64_1(mut out, pred_tps)
+            out.push_str(",\"cache_n\":")
+            out.push_u64(cached_toks)
+            out.push_str("}}")
+        }
+        .OpenAiCompletion => {
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, emit.req_id_str)
+            out.push_str(",\"object\":\"text_completion\",\"created\":")
+            out.push_u64(emit.created)
+            out.push_str(",\"model\":")
+            std.json.push_str(mut out, emit.model)
+            out.push_str(",\"content\":")
+            std.json.push_str_bytes(mut out, content)
+            out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+            std.json.push_str_bytes(mut out, content)
+            out.push_str(",\"finish_reason\":")
+            std.json.push_str(mut out, finish_reason)
+            out.push_str("}],\"usage\":{\"prompt_tokens\":")
+            out.push_u64(prompt_tokens.to_u64())
+            out.push_str(",\"completion_tokens\":")
+            out.push_u64(completion_tokens.to_u64())
+            out.push_str(",\"total_tokens\":")
+            out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+            out.push_str("}}")
+        }
+        .OpenAiResponses => {
+            let st_str = if finish_reason == "length" { "incomplete" } else { "completed" }
+            let id_b: [u8] = emit.req_id_str
+            let mod_b: [u8] = emit.model
+            let st_b: [u8] = st_str
+            write_responses_object_json(
+                mut out, id_b, emit.created, mod_b, st_b,
+                reasoning, content, tool_calls, prompt_tokens, completion_tokens,
+            )
+        }
+        .AnthropicMessages => {
+            let stop_reason = map_anthropic_stop(finish_reason, tool_calls.len() > 0u64, stop_hit is .Some(_))
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, emit.req_id_str)
+            out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+            std.json.push_str(mut out, emit.model)
+            out.push_str(",\"content\":[")
+            let wrote = false
+            if reasoning.len() > 0u64 {
+                out.push_str("{\"type\":\"thinking\",\"thinking\":")
+                std.json.push_str_bytes(mut out, reasoning)
+                out.push_str(",\"signature\":\"\"}")
+                wrote = true
+            }
+            if content.len() > 0u64 || tool_calls.len() == 0u64 {
+                if wrote { out.push_byte(',') }
+                out.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str_bytes(mut out, content)
+                out.push_byte('}')
+                wrote = true
+            }
+            for tc in tool_calls {
+                if wrote { out.push_byte(',') }
+                wrote = true
+                out.push_str("{\"type\":\"tool_use\",\"id\":")
+                std.json.push_str(mut out, tc.id)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, tc.name)
+                out.push_str(",\"input\":")
+                if tc.arguments.is_empty() { out.push_str("{}") } else { out.push_str(tc.arguments) }
+                out.push_byte('}')
+            }
+            out.push_str("],\"stop_reason\":")
+            std.json.push_str(mut out, stop_reason)
+            out.push_str(",\"stop_sequence\":")
+            match stop_hit {
+                .Some(ss) => std.json.push_str(mut out, ss)
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"usage\":{\"input_tokens\":")
+            out.push_u64(prompt_tokens.to_u64())
+            out.push_str(",\"output_tokens\":")
+            out.push_u64(completion_tokens.to_u64())
+            out.push_str("}}")
+        }
+    }
+    out
+}
+
+priv fn handle_tokenize_endpoint(body: [u8], info: strata_blood.engine.ModelInfo, shared: SharedSettings) -> http.Response needs {
+    strata_blood.engine.Engine,
+} {
+    let parsed_res = try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "send a JSON object" }
+        }
+        let has_prompt = (root.opt_field("prompt")? is .Some(_)) || (root.opt_field("content")? is .Some(_))
+        let has_msgs = root.opt_field("messages")? is .Some(_)
+        if has_prompt == has_msgs {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "send either 'prompt' (or 'content') or 'messages', not both" }
+        }
+        let ids: Vec<i32> = if has_prompt {
+            let p_str: str = match root.opt_str("prompt")? {
+                .Some(s) => s
+                .None => root.str_or("content", "")?
+            }
+            let ps = root.bool_or("parse_special", true)?
+            strata_blood.engine.Engine.encode_text(p_str, ps) catch {
+                e => fail ApiError { status: 500u16, code: "server_error", message: e.message }
+            }
+        } else {
+            let fmt = strata_blood.chat.detect_chat_format(info.arch, info.family)
+            let pr = parse_openai_chat(body, info.model_id, fmt, info.n_vocab, shared)?
+            strata_blood.engine.Engine.encode_segments(pr.gen.prompt_segments) catch {
+                e => fail ApiError { status: 500u16, code: "server_error", message: e.message }
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(64u64 + ids.len() * 7u64)
+        out.push_str("{\"count\":")
+        out.push_u64(ids.len())
+        out.push_str(",\"tokens\":[")
+        for i in 0u64..ids.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_i64(ids[i].to_i64())
+        }
+        out.push_str("],\"max_model_len\":")
+        out.push_u64(info.context_length)
+        out.push_str(",\"token_strs\":null}")
+        out.to_str() ?? "{\"count\":0,\"tokens\":[]}"
+    } catch {
+        std.json.Bad { .. } => return api_error_response(ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON" })
+        ApiError { status, code, message } => return api_error_response(ApiError { status, code, message })
+    }
+    json_response(200u16, move parsed_res)
+}
+
+priv fn handle_detokenize_endpoint(body: [u8], info: strata_blood.engine.ModelInfo) -> http.Response needs {
+    strata_blood.engine.Engine,
+} {
+    let text = try {
+        let root = std.json.Cursor.new(body)
+        let .Some(tc) = root.opt_field("tokens")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "tokens: expected an array of token ids" }
+        }
+        if !(tc.kind()? is .Array) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "tokens: expected an array of token ids" }
+        }
+        let ids: Vec<i32> = []
+        let cur = tc
+        loop {
+            let .Some(el) = cur.next_elem()? else { break }
+            if !(el.kind()? is .Number) {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "tokens must be non-negative integers" }
+            }
+            let v = el.as_i64()?
+            if v < 0i64 || (info.n_vocab > 0u64 && v.to_u64() >= info.n_vocab) {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "tokens: $v is outside vocabulary" }
+            }
+            ids.push(v.to_i32())
+        }
+        strata_blood.engine.Engine.decode_tokens(ids) catch {
+            e => fail ApiError { status: 500u16, code: "server_error", message: e.message }
+        }
+    } catch {
+        std.json.Bad { .. } => return api_error_response(ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON" })
+        ApiError { status, code, message } => return api_error_response(ApiError { status, code, message })
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + text.len() * 2u64)
+    out.push_str("{\"content\":")
+    std.json.push_str(mut out, text)
+    out.push_str(",\"prompt\":")
+    std.json.push_str(mut out, text)
+    out.push_byte('}')
+    json_response(200u16, out.to_str() ?? "{\"content\":\"\",\"prompt\":\"\"}")
+}
+
+priv fn extract_host_name(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return "" }
+    let lo: u64 = try {
+        let idx = s.find("://")?
+        idx + 3u64
+    } catch {
+        std.NotFound {} => 0u64
+    }
+    let hi: u64 = try {
+        s.find_from("/", lo)?
+    } catch {
+        std.NotFound {} => s.len()
+    }
+    if lo >= hi { return "" }
+    let b: [u8] = s
+    if b[lo] == '[' {
+        let close_i: u64 = try {
+            s.find_from("]", lo + 1u64)?
+        } catch {
+            std.NotFound {} => return ""
+        }
+        if close_i > hi { return "" }
+        return s[lo + 1u64..close_i].clone()
+    }
+    let colon_cnt: u64 = 0u64
+    let last_colon: u64 = hi
+    for i in lo..hi {
+        if b[i] == ':' {
+            colon_cnt += 1u64
+            last_colon = i
+        }
+    }
+    let end: u64 = if colon_cnt == 1u64 { last_colon } else { hi }
+    let trimmed_end: u64 = if end > lo && b[end - 1u64] == '.' { end - 1u64 } else { end }
+    s[lo..trimmed_end].clone()
+}
+
+priv fn is_ip_literal(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name.contains(":") { return true }
+    let b: [u8] = name
+    let has_dot = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '.' {
+            has_dot = true
+        } else if c < '0' || c > '9' {
+            return false
+        }
+    }
+    has_dot
+}
+
+pub fn host_header_allowed(host_hdr: str, allowed_hosts: [str], bound_host: str, has_api_key: bool) -> bool {
+    if has_api_key { return true }
+    let trimmed = host_hdr.trim()
+    if trimmed.is_empty() { return true }
+    for raw_entry in allowed_hosts {
+        if raw_entry.trim() == "*" { return true }
+    }
+    let name = extract_host_name(trimmed)
+    if name.is_empty() { return false }
+    if is_ip_literal(name) || name == "localhost" || name.ends_with(".localhost") {
+        return true
+    }
+    let bh = extract_host_name(bound_host)
+    if !bh.is_empty() && bh != "0.0.0.0" && bh != "*" && name == bh {
+        return true
+    }
+    for raw_entry in allowed_hosts {
+        let e = std.text.ascii_lower_str(raw_entry.trim())
+        if e.is_empty() { continue }
+        if e.starts_with(".") {
+            let bare = extract_host_name(e[1u64..e.len()])
+            if !bare.is_empty() && (name == bare || name.ends_with(".$bare")) {
+                return true
+            }
+        } else {
+            let en = extract_host_name(e)
+            if !en.is_empty() && name == en {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn handle_exchange_request(
+    rt: ServerRuntime,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+) -> http.Outcome needs {
+    strata_blood.engine.Engine,
+    strata_blood.ffi.StrataDlSys,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    if http.unmatched_response(req) is .Some(res) {
+        return .Reply(move res)
+    }
+
+    // DNS rebinding protection matching strata-relic (config.allowed_hosts + $STRATA_ALLOWED_HOSTS)
+    let host_hdr = req.header("host") ?? ""
+    let host_ok = std.sync.Shared.with_mutex(rt.inner) { st =>
+        host_header_allowed(host_hdr, st.cfg.allowed_hosts, st.cfg.host, !st.cfg.api_key.is_empty())
+    }
+    if !host_ok {
+        return .Reply(json_response(
+            403u16,
+            format_error_json(
+                "forbidden",
+                "Host '$host_hdr' is not allowed (DNS rebinding protection). Add it to allowed_hosts in config or STRATA_ALLOWED_HOSTS, or set api_key.",
+            ),
+        ))
+    }
+
+    // CORS preflight
+    match req.route_id {
+        ROUTE_OPT_CHAT | ROUTE_OPT_COMP | ROUTE_OPT_RESP | ROUTE_OPT_MSG | ROUTE_OPT_MSG_V1V1 | ROUTE_OPT_MODELS | ROUTE_OPT_APPLY | ROUTE_OPT_TOK | ROUTE_OPT_DETOK => {
+            return .Reply(http.Response.text(204u16, ""))
+        }
+        _ => ()
+    }
+
+    // Public routes (no auth required): /health, /api/health, static WebUI
+    let now_ms = unix_now_ms()
+    let now_sec = now_ms / 1000u64
+    let now_ns = std.perf.now_ns()
+
+    match req.route_id {
+        ROUTE_HEALTH | ROUTE_API_HEALTH => {
+            let info = strata_blood.engine.Engine.info()
+            let has_key = std.sync.Shared.with_mutex(rt.inner) { st => !st.cfg.api_key.is_empty() }
+            return .Reply(json_response(200u16, format_health_json(info, has_key)))
+        }
+        ROUTE_INDEX => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, ["index.html"], "no-cache"))
+        }
+        ROUTE_API_MONITOR => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, ["monitor.html"], "no-cache"))
+        }
+        ROUTE_WEB_FILE => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, [req.param(0u64) ?? ""], "no-cache"))
+        }
+        ROUTE_WEB_LOCALES => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, ["locales", req.param(0u64) ?? ""], "no-cache"))
+        }
+        ROUTE_WEB_VENDOR_1 => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, ["vendor", req.param(0u64) ?? ""], "no-cache"))
+        }
+        ROUTE_WEB_VENDOR_2 => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, ["vendor", req.param(0u64) ?? "", req.param(1u64) ?? ""], "no-cache"))
+        }
+        ROUTE_FONTS => {
+            let wd = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.web_dir.clone() }
+            return .Reply(serve_web_file(wd, ["fonts", req.param(0u64) ?? ""], "max-age=86400"))
+        }
+        _ => ()
+    }
+
+    // Auth check for API routes
+    let api_key = std.sync.Shared.with_mutex(rt.inner) { st => st.cfg.api_key.clone() }
+    if !check_auth(req, api_key) {
+        return .Reply(json_response(401u16, format_error_json("authentication_error", "missing or wrong API key")))
+    }
+
+    match req.route_id {
+        ROUTE_STATUS => {
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_status_json(st.ui, now_ns) }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_V1_STATUS | ROUTE_V1_TELEMETRY => {
+            let info = strata_blood.engine.Engine.info()
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_v1_status_json(st.ui, info, now_sec) }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_METRICS_PROM => {
+            let info = strata_blood.engine.Engine.info()
+            let text = std.sync.Shared.with_mutex(rt.inner) { mut st => format_strata_prometheus(mut st.ui, info) }
+            return .Reply(http.Response.text(200u16, move text).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+        }
+        ROUTE_METRICS => {
+            let info = strata_blood.engine.Engine.info()
+            let want_prom: bool = (query_param(req, "format") ?? "") == "prometheus"
+                || ((req.header("accept") ?? "").contains("text/plain"))
+            if want_prom {
+                let text = std.sync.Shared.with_mutex(rt.inner) { mut st => format_strata_prometheus(mut st.ui, info) }
+                return .Reply(http.Response.text(200u16, move text).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+            }
+            let all_reqs = (query_param(req, "requests") ?? "") == "all"
+            let body = std.sync.Shared.with_mutex(rt.inner) { st =>
+                format_strata_metrics_json(st.ui, info, all_reqs, now_sec, now_ns)
+            }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_MODELS | ROUTE_MODELS_ALT => {
+            let info = strata_blood.engine.Engine.info()
+            let (aliases, started) = std.sync.Shared.with_mutex(rt.inner) { st =>
+                let al: Vec<str> = []
+                for x in st.cfg.aliases { al.push(x.clone()) }
+                (al, st.ui.started_sec)
+            }
+            return .Reply(json_response(200u16, format_models_json(info, aliases, started)))
+        }
+        ROUTE_MODEL_GET | ROUTE_MODEL_GET_ALT => {
+            let info = strata_blood.engine.Engine.info()
+            let asked = req.param(0u64) ?? ""
+            let (aliases, started) = std.sync.Shared.with_mutex(rt.inner) { st =>
+                let al: Vec<str> = []
+                for x in st.cfg.aliases { al.push(x.clone()) }
+                (al, st.ui.started_sec)
+            }
+            if asked == info.model_id {
+                let b = std.bytes.Bytes.with_capacity(384u64)
+                push_model_entry_json(mut b, info.model_id, "", aliases, info, started)
+                return .Reply(json_response(200u16, b.to_str() ?? "{}"))
+            }
+            for al in aliases {
+                if asked == al {
+                    let b = std.bytes.Bytes.with_capacity(384u64)
+                    push_model_entry_json(mut b, al, info.model_id, aliases, info, started)
+                    return .Reply(json_response(200u16, b.to_str() ?? "{}"))
+                }
+            }
+            return .Reply(json_response(404u16, format_error_json("model_not_found", "The model '$asked' does not exist")))
+        }
+        ROUTE_PROPS => {
+            let info = strata_blood.engine.Engine.info()
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_props_json(info, st.shared) }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_SLOTS => {
+            let info = strata_blood.engine.Engine.info()
+            if !info.loaded { return .Reply(json_response(200u16, "[]")) }
+            let (busy, in_use) = std.sync.Shared.with_mutex(rt.inner) { st =>
+                match st.ui.live_req {
+                    .Some(lv) => (true, lv.prompt_tokens.to_u64())
+                    .None => (false, st.ui.last_prompt_tokens.to_u64())
+                }
+            }
+            let b = std.bytes.Bytes.with_capacity(128u64)
+            b.push_str("[{\"id\":0,\"n_ctx\":")
+            b.push_u64(info.context_length)
+            b.push_str(",\"is_processing\":")
+            b.push_str(if busy { "true" } else { "false" })
+            b.push_str(",\"n_prompt_tokens\":")
+            b.push_u64(in_use)
+            b.push_str("}]")
+            return .Reply(json_response(200u16, b.to_str() ?? "[]"))
+        }
+        ROUTE_SLOT_ACTION => {
+            let action = query_param(req, "action") ?? ""
+            let fname_res = try {
+                let c = std.json.Cursor.new(req.body_bytes())
+                c.str_or("filename", "")?
+            } catch {
+                std.json.Bad { .. } => {
+                    return .Reply(json_response(400u16, format_error_json("invalid_request_error", "malformed JSON body")))
+                }
+            }
+            if !safe_segment(fname_res) {
+                return .Reply(json_response(400u16, format_error_json("invalid_request_error", "invalid slot filename")))
+            }
+            if action == "save" {
+                let rep = strata_blood.engine.Engine.save_slot(fname_res) catch {
+                    e => return .Reply(json_response(500u16, format_error_json("server_error", e.message)))
+                }
+                let b = std.bytes.Bytes.with_capacity(160u64)
+                b.push_str("{\"id_slot\":0,\"filename\":")
+                std.json.push_str(mut b, fname_res)
+                b.push_str(",\"n_saved\":")
+                b.push_i64(rep.tokens)
+                b.push_str(",\"n_written\":")
+                b.push_i64(rep.bytes)
+                b.push_str(",\"timings\":{\"save_ms\":")
+                push_f64_1(mut b, rep.elapsed_ms)
+                b.push_str("}}")
+                return .Reply(json_response(200u16, b.to_str() ?? "{}"))
+            }
+            if action == "restore" {
+                let rep = strata_blood.engine.Engine.restore_slot(fname_res) catch {
+                    e => return .Reply(json_response(500u16, format_error_json("server_error", e.message)))
+                }
+                let b = std.bytes.Bytes.with_capacity(160u64)
+                b.push_str("{\"id_slot\":0,\"filename\":")
+                std.json.push_str(mut b, fname_res)
+                b.push_str(",\"n_restored\":")
+                b.push_i64(rep.tokens)
+                b.push_str(",\"n_read\":")
+                b.push_i64(rep.bytes)
+                b.push_str(",\"timings\":{\"restore_ms\":")
+                push_f64_1(mut b, rep.elapsed_ms)
+                b.push_str("}}")
+                return .Reply(json_response(200u16, b.to_str() ?? "{}"))
+            }
+            return .Reply(json_response(400u16, format_error_json("invalid_request_error", "action must be save or restore")))
+        }
+        ROUTE_SETTINGS_GET => {
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_settings_json(st.shared) }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_SETTINGS_POST => {
+            let next_sh = apply_settings_body(req.body_bytes()) catch {
+                err => return .Reply(api_error_response(err))
+            }
+            let body = format_settings_json(next_sh)
+            std.sync.Shared.with_mutex(rt.inner) { mut st => st.shared = move next_sh }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_CONFIG_GET => {
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_config_view_json(st.cfg) }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_CONFIG_POST => {
+            let body = std.sync.Shared.with_mutex(rt.inner) { st => format_config_view_json(st.cfg) }
+            return .Reply(json_response(200u16, move body))
+        }
+        ROUTE_MCP => {
+            return .Reply(json_response(200u16, "{\"servers\":[],\"tools\":0}"))
+        }
+        ROUTE_API_REQUESTS => {
+            let info = strata_blood.engine.Engine.info()
+            let rid = query_param(req, "id")
+            let body_opt = std.sync.Shared.with_mutex(rt.inner) { st => format_api_requests_json(st.ui, info, rid) }
+            match move body_opt {
+                .Some(b) => return .Reply(json_response(200u16, move b))
+                .None => return .Reply(json_response(404u16, format_error_json("not_found", "request no longer retained")))
+            }
+        }
+        ROUTE_API_EXPERT_HEAT => {
+            let (ep_path, every) = std.sync.Shared.with_mutex(rt.inner) { st =>
+                (st.cfg.expert_profile_save.clone(), st.cfg.expert_profile_save_every)
+            }
+            let (code, body) = render_expert_heat_json(ep_path, every)
+            return .Reply(json_response(code, move body))
+        }
+        ROUTE_LOAD | ROUTE_V1_LOAD => {
+            let st_s = strata_blood.engine.Engine.load() catch {
+                e => return .Reply(json_response(503u16, format_error_json("server_error", e.message)))
+            }
+            if req.route_id == ROUTE_V1_LOAD {
+                let info = strata_blood.engine.Engine.info()
+                let v1 = std.sync.Shared.with_mutex(rt.inner) { st => format_v1_status_json(st.ui, info, now_sec) }
+                let vb: [u8] = v1
+                let b = std.bytes.Bytes.with_capacity(vb.len() + 32u64)
+                b.push_str("{\"status\":")
+                std.json.push_str(mut b, st_s)
+                if vb.len() > 2u64 {
+                    b.push_byte(',')
+                    b.push_bytes(vb[1u64..vb.len()])
+                } else {
+                    b.push_byte('}')
+                }
+                return .Reply(json_response(200u16, b.to_str() ?? "{\"status\":\"loaded\"}"))
+            }
+            return .Reply(json_response(200u16, "{\"status\":\"$st_s\"}"))
+        }
+        ROUTE_UNLOAD | ROUTE_V1_UNLOAD => {
+            let st_s = strata_blood.engine.Engine.unload() catch {
+                e => return .Reply(json_response(503u16, format_error_json("server_error", e.message)))
+            }
+            let code: u16 = if st_s == "busy" { 409u16 } else { 200u16 }
+            return .Reply(json_response(code, "{\"status\":\"$st_s\"}"))
+        }
+        ROUTE_V1_VRAM => {
+            let (res_mib, dev_idx) = try {
+                let root = std.json.Cursor.new(req.body_bytes())
+                let r: i64 = match root.opt_field("reserve_mib")? {
+                    .Some(rc) => if rc.kind()? is .Null { -1i64 } else { rc.as_i64()? }
+                    .None => -1i64
+                }
+                let d: i32 = match root.opt_field("device")? {
+                    .Some(dc) => if dc.kind()? is .Null { -1i32 } else { dc.as_i64()?.to_i32() }
+                    .None => -1i32
+                }
+                (r, d)
+            } catch {
+                std.json.Bad { .. } => return .Reply(api_error_response(ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON" }))
+            }
+            let vr = strata_blood.engine.Engine.vram(res_mib, dev_idx) catch {
+                e => return .Reply(json_response(503u16, format_error_json("server_error", e.message)))
+            }
+            let b = std.bytes.Bytes.with_capacity(256u64)
+            b.push_str("{\"ok\":")
+            b.push_str(if vr.ok { "true" } else { "false" })
+            b.push_str(",\"reserve_mib\":")
+            b.push_i64(vr.reserve_mib)
+            b.push_str(",\"expert_slots\":")
+            b.push_i64(vr.expert_slots)
+            b.push_str(",\"expert_slots_full\":")
+            b.push_i64(vr.expert_slots_full)
+            b.push_str(",\"expert_cache_mib\":")
+            b.push_i64(vr.expert_cache_mib)
+            b.push_str(",\"expert_cache_full_mib\":")
+            b.push_i64(vr.expert_cache_full_mib)
+            b.push_str(",\"vram_free_mib\":")
+            b.push_i64(vr.vram_free_mib)
+            b.push_str(",\"prompt_chunk\":")
+            b.push_i64(vr.prompt_chunk)
+            b.push_byte('}')
+            return .Reply(json_response(200u16, b.to_str() ?? "{\"ok\":true}"))
+        }
+        ROUTE_TOKENIZE | ROUTE_V1_TOKENIZE => {
+            let info = strata_blood.engine.Engine.info()
+            let shared = std.sync.Shared.with_mutex(rt.inner) { st => clone_shared(st.shared) }
+            return .Reply(handle_tokenize_endpoint(req.body_bytes(), info, shared))
+        }
+        ROUTE_DETOKENIZE | ROUTE_V1_DETOKENIZE => {
+            let info = strata_blood.engine.Engine.info()
+            return .Reply(handle_detokenize_endpoint(req.body_bytes(), info))
+        }
+        ROUTE_APPLY_TEMPLATE => {
+            let info = strata_blood.engine.Engine.info()
+            let fmt = strata_blood.chat.detect_chat_format(info.arch, info.family)
+            let shared = std.sync.Shared.with_mutex(rt.inner) { st => clone_shared(st.shared) }
+            let out_json = render_apply_template_json(req.body_bytes(), fmt, shared) catch {
+                err => return .Reply(api_error_response(err))
+            }
+            return .Reply(json_response(200u16, move out_json))
+        }
+        ROUTE_MESSAGES_COUNT => {
+            let info = strata_blood.engine.Engine.info()
+            let fmt = strata_blood.chat.detect_chat_format(info.arch, info.family)
+            let shared = std.sync.Shared.with_mutex(rt.inner) { st => clone_shared(st.shared) }
+            let pr = parse_anthropic_messages(req.body_bytes(), info.model_id, fmt, shared) catch {
+                err => return .Reply(api_error_response(err))
+            }
+            let ids = strata_blood.engine.Engine.encode_segments(pr.gen.prompt_segments) catch {
+                e => return .Reply(json_response(500u16, format_error_json("server_error", e.message)))
+            }
+            return .Reply(json_response(200u16, "{\"input_tokens\":${ids.len()}}"))
+        }
+        ROUTE_CHAT | ROUTE_COMPLETIONS | ROUTE_COMPLETION_RAW | ROUTE_RESPONSES | ROUTE_MESSAGES | ROUTE_MESSAGES_V1V1 => {
+            let info = strata_blood.engine.Engine.info()
+            let fmt = strata_blood.chat.detect_chat_format(info.arch, info.family)
+            let (shared, strict, aliases) = std.sync.Shared.with_mutex(rt.inner) { st =>
+                let al: Vec<str> = []
+                for x in st.cfg.aliases { al.push(x.clone()) }
+                (clone_shared(st.shared), st.cfg.strict_model, al)
+            }
+            let body_bytes: [u8] = req.body_bytes()
+            let parsed = match req.route_id {
+                ROUTE_CHAT => parse_openai_chat(body_bytes, info.model_id, fmt, info.n_vocab, shared) catch {
+                    err => return .Reply(api_error_response(err))
+                }
+                ROUTE_COMPLETIONS | ROUTE_COMPLETION_RAW => parse_openai_completion(body_bytes, info.model_id, info.n_vocab, shared) catch {
+                    err => return .Reply(api_error_response(err))
+                }
+                ROUTE_RESPONSES => parse_openai_responses(body_bytes, info.model_id, fmt, info.n_vocab, shared) catch {
+                    err => return .Reply(json_response(err.status, format_responses_error_json(err.code, err.message)))
+                }
+                _ => parse_anthropic_messages(body_bytes, info.model_id, fmt, shared) catch {
+                    err => return .Reply(api_error_response(err))
+                }
+            }
+            if !check_model_strict(parsed.model, info, aliases, strict) {
+                let err_body = if req.route_id == ROUTE_RESPONSES {
+                    format_responses_error_json("model_not_found", "The model '${parsed.model}' does not exist")
+                } else {
+                    format_error_json("model_not_found", "The model '${parsed.model}' does not exist")
+                }
+                return .Reply(json_response(404u16, move err_body))
+            }
+
+            let raw_input_str = std.text.from_utf8_lossy(if body_bytes.len() > MONITOR_TEXT_CAP { body_bytes[0u64..MONITOR_TEXT_CAP] } else { body_bytes })
+            let path_lbl = route_path_label(req.route_id)
+            let api_lbl = api_kind_name(parsed.kind)
+            let rf_lbl = grammar_format_label(parsed.gen.grammar)
+            let prompt_est_raw: u32 = ((parsed.gen.prompt.len() + 3u64) / 4u64).to_u32()
+            let prompt_est: u32 = if prompt_est_raw == 0u32 { 1u32 } else { prompt_est_raw }
+
+            let others = std.sync.Shared.with_mutex(rt.inner) { st => st.waiting.len() }
+            if others >= MAX_WAITING {
+                return .Reply(json_response(429u16, format_error_json("rate_limit_error", "the inference queue is full; retry later")))
+            }
+            let wait: bool = others > 0u64 || strata_blood.engine.Engine.busy()
+            let eng_h: u64 = 0u64
+            if !wait {
+                match try strata_blood.engine.Engine.start(parsed.gen) {
+                    .Ok(h) => eng_h = h
+                    .Err(e) => {
+                        if e.kind == strata_blood.engine.EngineErrorKind.Busy {
+                            wait = true
+                        } else {
+                            let st_code: u16 = if e.kind == strata_blood.engine.EngineErrorKind.InvalidRequest { 400u16 } else { 503u16 }
+                            return .Reply(json_response(st_code, format_error_json("invalid_request_error", e.message)))
+                        }
+                    }
+                }
+            }
+
+            let fid: u64 = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                let (id, id_str) = next_request_id(mut st, parsed.kind)
+                let begin = BeginReqInfo {
+                    req_id: id_str.clone(),
+                    path: path_lbl.clone(),
+                    api: api_lbl,
+                    model: parsed.model.clone(),
+                    stream: parsed.stream,
+                    response_format: rf_lbl,
+                    raw_input: raw_input_str,
+                    prompt_tokens: prompt_est,
+                    max_tokens: parsed.gen.sampling.max_tokens,
+                    now_ms,
+                    now_ns,
+                }
+                let stop_matcher = strata_blood.chat.StopMatcher.new(parsed.gen.stop)
+                if wait {
+                    st.waiting.push(WaitingRequest {
+                        fid: id,
+                        request_id: meta.request_id,
+                        begin: move begin,
+                        gen: parsed.gen,
+                        beat_ns: now_ns,
+                    })
+                    st.ui.queued = st.waiting.len()
+                } else {
+                    ui_begin_request(mut st.ui, move begin)
+                }
+
+                let parser = strata_blood.chat.StreamOutputParser.new(strata_blood.chat.ParserOpts {
+                    start_in_reasoning: parsed.start_in_reasoning,
+                    parse_tools: parsed.parse_tools,
+                    by_id: info.uses_control_marks,
+                })
+                if !parsed.forced_opening.is_empty() {
+                    parser.seed_forced_opening(parsed.forced_opening)
+                }
+                let id_b: [u8] = id_str
+                let mod_b: [u8] = parsed.model
+                let chunk_prefix = build_openai_chunk_prefix(id_b, now_sec, mod_b)
+                let fl = ActiveFlight {
+                    request_id: meta.request_id,
+                    engine_handle: eng_h,
+                    is_stream: parsed.stream,
+                    sent_header: false,
+                    started_ns: now_ns,
+                    first_token_ns: 0u64,
+                    got_first_token: false,
+                    prompt_tokens_est: prompt_est,
+                    emit: StreamEmitState {
+                        flight_id: id,
+                        kind: parsed.kind,
+                        req_id_str: id_str,
+                        path: path_lbl,
+                        model: parsed.model,
+                        created: now_sec,
+                        include_usage: parsed.include_usage,
+                        openai_chunk_prefix: move chunk_prefix,
+                        tool_index: 0u64,
+                        anth_block_idx: 0u64,
+                        anth_open_kind: .None,
+                        anth_used_tool: false,
+                        resp_output_idx: 0u64,
+                        resp_open_kind: .None,
+                    },
+                    tools: move parsed.tools,
+                    parser,
+                    stop_matcher,
+                    want_logprobs: parsed.top_logprobs >= 0i32,
+                    lp_buf: if parsed.top_logprobs >= 0i32 { std.bytes.Bytes.with_capacity(1024u64) } else { std.bytes.Bytes.new() },
+                    mon_output: std.bytes.Bytes.with_capacity(512u64),
+                    mon_reasoning: std.bytes.Bytes.with_capacity(256u64),
+                    mon_tools: [],
+                    pending_sse: std.bytes.Bytes.with_capacity(1024u64),
+                    pending_sse_pos: 0u64,
+                    pending_done: false,
+                    last_beat_ns: now_ns,
+                }
+                st.m.requests_total.inc()
+                st.m.active_streams.inc()
+                st.req_to_flight.insert(meta.request_id, id)
+                st.flights.insert(id, std.Box.new(move fl))
+                id
+            }
+
+            let head = if parsed.stream { sse_head() } else { json_head() }
+            return .Pull { head, flight: http.FlightId.new(fid) }
+        }
+        _ => return .Reply(json_response(404u16, format_error_json("not_found", "not found")))
+    }
+}
+
+priv fn clone_shared(s: SharedSettings) -> SharedSettings {
+    SharedSettings {
+        active: s.active,
+        temperature: s.temperature,
+        top_p: s.top_p,
+        top_k: s.top_k,
+        min_p: s.min_p,
+        max_tokens: s.max_tokens,
+        repeat_penalty: s.repeat_penalty,
+        presence_penalty: s.presence_penalty,
+        frequency_penalty: s.frequency_penalty,
+        reasoning_effort: s.reasoning_effort.clone(),
+        reasoning_budget_tokens: s.reasoning_budget_tokens,
+        enable_thinking: s.enable_thinking,
+    }
+}
+
+priv fn wake_next_waiting(rt: ServerRuntime) needs { strata_blood.engine.Engine } {
+    if strata_blood.engine.Engine.busy() { return }
+    let next_opt: Option<WaitingRequest> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        if st.waiting.len() == 0u64 { return .None }
+        let w = st.waiting.try_remove(0u64)
+        st.ui.queued = st.waiting.len()
+        w
+    }
+    let .Some(w) = move next_opt else { return }
+    match try strata_blood.engine.Engine.start(w.gen) {
+        .Ok(h) => {
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                ui_begin_request(mut st.ui, move w.begin)
+                if st.flights.remove(w.fid) is .Some(fb) {
+                    let fl = fb.take()
+                    fl.engine_handle = h
+                    fl.started_ns = std.perf.now_ns()
+                    fb.set(move fl)
+                    st.flights.insert(w.fid, move fb)
+                }
+            }
+        }
+        .Err(_) => {
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                if st.flights.remove(w.fid) is .Some(fb) {
+                    let fl = fb.take()
+                    fl.pending_done = true
+                    fb.set(move fl)
+                    st.flights.insert(w.fid, move fb)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_exchange_pull(
+    rt: ServerRuntime,
+    flight: http.FlightId,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep needs {
+    strata_blood.engine.Engine,
+    std.sys.Clock,
+} {
+    let fid = flight.raw()
+    let fl_opt = std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.remove(fid) }
+    let .Some(fl_box) = move fl_opt else { return .Done }
+    let ActiveFlight {
+        request_id,
+        engine_handle,
+        is_stream,
+        sent_header,
+        started_ns,
+        first_token_ns,
+        got_first_token,
+        prompt_tokens_est,
+        emit,
+        tools,
+        parser,
+        stop_matcher,
+        want_logprobs,
+        lp_buf,
+        mon_output,
+        mon_reasoning,
+        mon_tools,
+        pending_sse,
+        pending_sse_pos,
+        pending_done,
+        last_beat_ns,
+    } = fl_box.take()
+
+    // Drain any buffered SSE / JSON payload first
+    if pending_sse_pos < pending_sse.len() {
+        drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
+        let still_more = pending_sse_pos < pending_sse.len()
+        if !still_more && pending_done {
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                let _ = st.req_to_flight.remove(request_id)
+                st.m.active_streams.dec()
+            }
+            return .Done
+        }
+        fl_box.set(ActiveFlight {
+            request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
+            prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
+            mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
+        })
+        std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.insert(fid, move fl_box) }
+        return yield_pull(rt)
+    }
+    if pending_done {
+        std.sync.Shared.with_mutex(rt.inner) { mut st =>
+            let _ = st.req_to_flight.remove(request_id)
+            st.m.active_streams.dec()
+        }
+        return .Done
+    }
+
+    // If still waiting in queue, check if front of queue can start; emit SSE keep-alive if streaming
+    if engine_handle == 0u64 {
+        let now_ns = std.perf.now_ns()
+        if is_stream && (now_ns - last_beat_ns) >= WAIT_BEAT_NS {
+            out.push_bytes(b": keep-alive\n\n")
+            last_beat_ns = now_ns
+        }
+        fl_box.set(ActiveFlight {
+            request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
+            prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
+            mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
+        })
+        std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.insert(fid, move fl_box) }
+        wake_next_waiting(rt)
+        return yield_pull(rt)
+    }
+
+    // Emit initial SSE framing header on first active pull (for streaming endpoints)
+    if is_stream && !sent_header {
+        sent_header = true
+        let id_b: [u8] = emit.req_id_str
+        let mod_b: [u8] = emit.model
+        match emit.kind {
+            .OpenAiChat => write_openai_chat_sse_delta_prefixed(mut out, emit.openai_chunk_prefix.view_of(), true, b"", b"", b"")
+            .OpenAiResponses => write_responses_sse_created(mut out, id_b, emit.created, mod_b)
+            .AnthropicMessages => write_anthropic_sse_start(mut out, id_b, mod_b, prompt_tokens_est)
+            .OpenAiCompletion => ()
+        }
+    }
+
+    let step = strata_blood.engine.Engine.next_step(engine_handle)
+    match step {
+        .Pending => {
+            let now_ns = std.perf.now_ns()
+            if is_stream && (now_ns - last_beat_ns) >= WAIT_BEAT_NS {
+                out.push_bytes(b": keep-alive\n\n")
+                last_beat_ns = now_ns
+            }
+            fl_box.set(ActiveFlight {
+                request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
+                prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
+                mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
+            })
+            std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.insert(fid, move fl_box) }
+            return yield_pull(rt)
+        }
+        .Token { text, token_count, logprobs_json, .. } => {
+            let now_ns = std.perf.now_ns()
+            let observe_ttft = !got_first_token
+            if observe_ttft {
+                got_first_token = true
+                first_token_ns = now_ns
+            }
+            let lp_b: [u8] = logprobs_json
+            if want_logprobs && lp_b.len() > 0u64 && !is_stream {
+                if lp_buf.len() > 0u64 { lp_buf.push_byte(',') }
+                lp_buf.push_bytes(lp_b)
+            }
+
+            if emit.kind is .OpenAiCompletion {
+                let hit = stop_matcher.push(text) { sl =>
+                    push_capped_bytes(mut mon_output, sl)
+                    if is_stream {
+                        let id_b: [u8] = emit.req_id_str
+                        let mod_b: [u8] = emit.model
+                        write_openai_completion_sse(mut out, id_b, emit.created, mod_b, sl, b"")
+                    }
+                }
+                if hit { strata_blood.engine.Engine.cancel(engine_handle) }
+            } else {
+                let hit_any = false
+                let first_lp_used = false
+                parser.feed(text) { ch, sl =>
+                    let cur_lp: [u8] = if !first_lp_used && want_logprobs && lp_b.len() > 0u64 {
+                        first_lp_used = true
+                        lp_b
+                    } else {
+                        b""
+                    }
+                    match ch {
+                        .Content => {
+                            let hit = stop_matcher.push(sl) { safe_sl =>
+                                if is_stream {
+                                    emit_parsed_channel_to_sse(
+                                        mut emit, tools, .Content, safe_sl, cur_lp,
+                                        mut out, mut pending_sse, pending_sse_pos,
+                                        mut mon_output, mut mon_reasoning, mut mon_tools,
+                                    )
+                                } else {
+                                    push_capped_bytes(mut mon_output, safe_sl)
+                                }
+                            }
+                            if hit { hit_any = true }
+                        }
+                        .Reasoning => {
+                            if is_stream {
+                                emit_parsed_channel_to_sse(
+                                    mut emit, tools, .Reasoning, sl, cur_lp,
+                                    mut out, mut pending_sse, pending_sse_pos,
+                                    mut mon_output, mut mon_reasoning, mut mon_tools,
+                                )
+                            } else {
+                                push_capped_bytes(mut mon_reasoning, sl)
+                            }
+                        }
+                        .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                            if is_stream {
+                                emit_parsed_channel_to_sse(
+                                    mut emit, tools, .ToolCallJson, sl, b"",
+                                    mut out, mut pending_sse, pending_sse_pos,
+                                    mut mon_output, mut mon_reasoning, mut mon_tools,
+                                )
+                            } else if strata_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
+                                let cid = "call_${emit.flight_id}_${emit.tool_index}"
+                                mon_tools.push(MonitorToolCall { id: cid, name: tc.name, arguments: tc.arguments_json })
+                                emit.tool_index += 1u64
+                            } else {
+                                push_capped_bytes(mut mon_output, sl)
+                            }
+                        }
+                    }
+                }
+                if hit_any { strata_blood.engine.Engine.cancel(engine_handle) }
+            }
+
+            if is_stream && pending_sse_pos < pending_sse.len() {
+                drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
+            }
+            let phase_lbl = match parser.state {
+                .Reasoning => "thinking"
+                .ToolCall => "calling tool"
+                .Content => "answering"
+            }
+            let req_id_lbl = emit.req_id_str.clone()
+            let updated = ActiveFlight {
+                request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
+                prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
+                mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
+            }
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                if observe_ttft {
+                    let dt_s = if now_ns > started_ns { (now_ns - started_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+                    st.m.ttft_seconds.observe(dt_s)
+                }
+                ui_note_tokens(mut st.ui, req_id_lbl, now_ns, token_count, phase_lbl)
+                fl_box.set(move updated)
+                st.flights.insert(fid, move fl_box)
+            }
+            return yield_pull(rt)
+        }
+        .Done {
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
+            prompt_ms,
+            decode_ms,
+            reused_tokens,
+            expert_hits,
+            expert_lookups,
+            expert_offloaded,
+            expert_file_reads,
+            drafts_offered,
+            drafts_accepted,
+            ..
+        } => {
+            if emit.kind is .OpenAiCompletion {
+                stop_matcher.flush { sl =>
+                    push_capped_bytes(mut mon_output, sl)
+                    if is_stream {
+                        let id_b: [u8] = emit.req_id_str
+                        let mod_b: [u8] = emit.model
+                        write_openai_completion_sse(mut pending_sse, id_b, emit.created, mod_b, sl, b"")
+                    }
+                }
+            } else {
+                parser.finish { ch, sl =>
+                    match ch {
+                        .Content => {
+                            let _ = stop_matcher.push(sl) { safe_sl =>
+                                if is_stream {
+                                    emit_parsed_channel_to_sse(
+                                        mut emit, tools, .Content, safe_sl, b"",
+                                        mut out, mut pending_sse, pending_sse_pos,
+                                        mut mon_output, mut mon_reasoning, mut mon_tools,
+                                    )
+                                } else {
+                                    push_capped_bytes(mut mon_output, safe_sl)
+                                }
+                            }
+                        }
+                        .Reasoning => {
+                            if is_stream {
+                                emit_parsed_channel_to_sse(
+                                    mut emit, tools, .Reasoning, sl, b"",
+                                    mut out, mut pending_sse, pending_sse_pos,
+                                    mut mon_output, mut mon_reasoning, mut mon_tools,
+                                )
+                            } else {
+                                push_capped_bytes(mut mon_reasoning, sl)
+                            }
+                        }
+                        .ToolCallJson => if !(stop_matcher.hit is .Some(_)) {
+                            if is_stream {
+                                emit_parsed_channel_to_sse(
+                                    mut emit, tools, .ToolCallJson, sl, b"",
+                                    mut out, mut pending_sse, pending_sse_pos,
+                                    mut mon_output, mut mon_reasoning, mut mon_tools,
+                                )
+                            } else if strata_blood.chat.parse_tool_call(sl, tools) is .Some(tc) {
+                                let cid = "call_${emit.flight_id}_${emit.tool_index}"
+                                mon_tools.push(MonitorToolCall { id: cid, name: tc.name, arguments: tc.arguments_json })
+                                emit.tool_index += 1u64
+                            } else {
+                                push_capped_bytes(mut mon_output, sl)
+                            }
+                        }
+                    }
+                }
+                stop_matcher.flush { sl =>
+                    if is_stream {
+                        emit_parsed_channel_to_sse(
+                            mut emit, tools, .Content, sl, b"",
+                            mut out, mut pending_sse, pending_sse_pos,
+                            mut mon_output, mut mon_reasoning, mut mon_tools,
+                        )
+                    } else {
+                        push_capped_bytes(mut mon_output, sl)
+                    }
+                }
+            }
+
+            let eng_gen = strata_blood.engine.Engine.info().gen
+            strata_blood.engine.Engine.release(engine_handle)
+            engine_handle = 0u64
+
+            let eff_finish: str = if stop_matcher.hit is .Some(_) {
+                "stop"
+            } else if mon_tools.len() > 0u64 && finish_reason == "stop" {
+                "tool_calls"
+            } else {
+                finish_reason.clone()
+            }
+
+            let resp_json_for_mon: str = ""
+            if is_stream {
+                let id_b: [u8] = emit.req_id_str
+                let mod_b: [u8] = emit.model
+                match emit.kind {
+                    .OpenAiChat => {
+                        let fr_b: [u8] = eff_finish
+                        write_openai_chat_sse_final_with_usage(
+                            mut pending_sse, id_b, emit.created, mod_b, fr_b,
+                            prompt_tokens, reused_tokens, completion_tokens, prompt_ms, decode_ms, emit.include_usage,
+                        )
+                    }
+                    .OpenAiCompletion => {
+                        let fr_b: [u8] = eff_finish
+                        write_openai_completion_sse(mut pending_sse, id_b, emit.created, mod_b, b"", fr_b)
+                        pending_sse.push_bytes(b"data: [DONE]\n\n")
+                    }
+                    .OpenAiResponses => {
+                        let st_s = if eff_finish == "length" { "incomplete" } else { "completed" }
+                        let st_b: [u8] = st_s
+                        pending_sse.push_bytes(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":")
+                        write_responses_object_json(
+                            mut pending_sse, id_b, emit.created, mod_b, st_b,
+                            mon_reasoning.view_of(), mon_output.view_of(), mon_tools,
+                            prompt_tokens, completion_tokens,
+                        )
+                        pending_sse.push_bytes(b"}\n\n")
+                    }
+                    .AnthropicMessages => {
+                        if !(emit.anth_open_kind is .None) {
+                            write_anthropic_sse_block_stop(mut pending_sse, emit.anth_block_idx)
+                        }
+                        let stop_r = map_anthropic_stop(finish_reason, emit.anth_used_tool, stop_matcher.hit is .Some(_))
+                        let stop_rb: [u8] = stop_r
+                        let stop_seq_str = stop_matcher.hit ?? ""
+                        let stop_sb: [u8] = stop_seq_str
+                        write_anthropic_sse_finish_ex(mut pending_sse, stop_rb, stop_sb, prompt_tokens, completion_tokens)
+                    }
+                }
+            } else {
+                let whole = build_whole_json(
+                    emit,
+                    mon_output.view_of(),
+                    mon_reasoning.view_of(),
+                    mon_tools,
+                    lp_buf.view_of(),
+                    want_logprobs,
+                    finish_reason,
+                    stop_matcher.hit,
+                    prompt_tokens,
+                    reused_tokens,
+                    completion_tokens,
+                    prompt_ms,
+                    decode_ms,
+                )
+                resp_json_for_mon = std.text.from_utf8_lossy(whole.view_of())
+                pending_sse.push_bytes(whole.view_of())
+            }
+
+            let end_ms = unix_now_ms()
+            let end_ns = std.perf.now_ns()
+            let out_str = std.text.from_utf8_lossy(mon_output.view_of())
+            let rea_str = std.text.from_utf8_lossy(mon_reasoning.view_of())
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                st.m.prompt_tokens_total.add(prompt_tokens.to_u64())
+                st.m.completion_tokens_total.add(completion_tokens.to_u64())
+                ui_finish_request(mut st.ui, FinishReqInfo {
+                    req_id: emit.req_id_str.clone(),
+                    path: emit.path.clone(),
+                    api: api_kind_name(emit.kind),
+                    model: emit.model.clone(),
+                    gen: eng_gen,
+                    http_status: 200u16,
+                    finish_reason: eff_finish,
+                    error_msg: "",
+                    prompt_tokens,
+                    reused_tokens,
+                    completion_tokens,
+                    prompt_ms,
+                    decode_ms,
+                    started_ns,
+                    first_token_ns,
+                    got_first_token,
+                    expert_hits,
+                    expert_lookups,
+                    expert_offloaded,
+                    expert_file_reads,
+                    drafts_offered,
+                    drafts_accepted,
+                    output_text: out_str,
+                    reasoning_text: rea_str,
+                    response_json: resp_json_for_mon,
+                    now_ms: end_ms,
+                    now_ns: end_ns,
+                })
+            }
+            wake_next_waiting(rt)
+
+            pending_done = true
+            drain_pending_sse(mut pending_sse, mut pending_sse_pos, mut out)
+            if pending_sse_pos < pending_sse.len() {
+                fl_box.set(ActiveFlight {
+                    request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
+                    prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
+                    mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
+                })
+                std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.insert(fid, move fl_box) }
+                return yield_pull(rt)
+            }
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                let _ = st.req_to_flight.remove(request_id)
+                st.m.active_streams.dec()
+            }
+            return .Done
+        }
+        .Failed { message } => {
+            let eng_gen = strata_blood.engine.Engine.info().gen
+            strata_blood.engine.Engine.release(engine_handle)
+            let err_json = if emit.kind is .OpenAiResponses {
+                format_responses_error_json("server_error", message)
+            } else {
+                format_error_json("server_error", message)
+            }
+            if is_stream {
+                if emit.kind is .AnthropicMessages {
+                    out.push_bytes(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":")
+                    std.json.push_str(mut out, message)
+                    out.push_bytes(b"}}\n\n")
+                } else {
+                    out.push_bytes(b"data: ")
+                    out.push_str(err_json)
+                    out.push_bytes(b"\n\ndata: [DONE]\n\n")
+                }
+            } else {
+                out.push_str(err_json)
+            }
+            let end_ms = unix_now_ms()
+            let end_ns = std.perf.now_ns()
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                ui_finish_request(mut st.ui, FinishReqInfo {
+                    req_id: emit.req_id_str.clone(),
+                    path: emit.path.clone(),
+                    api: api_kind_name(emit.kind),
+                    model: emit.model.clone(),
+                    gen: eng_gen,
+                    http_status: 500u16,
+                    finish_reason: "error",
+                    error_msg: message,
+                    prompt_tokens: prompt_tokens_est,
+                    completion_tokens: 0u32,
+                    prompt_ms: 0.0,
+                    decode_ms: 0.0,
+                    started_ns,
+                    first_token_ns,
+                    got_first_token,
+                    expert_hits: 0i64,
+                    expert_lookups: 0i64,
+                    expert_offloaded: 0i64,
+                    expert_file_reads: 0i64,
+                    output_text: "",
+                    reasoning_text: "",
+                    response_json: "",
+                    now_ms: end_ms,
+                    now_ns: end_ns,
+                })
+                let _ = st.req_to_flight.remove(request_id)
+                st.m.active_streams.dec()
+            }
+            wake_next_waiting(rt)
+            return .Done
+        }
+    }
+}
+
+priv fn handle_exchange_close(rt: ServerRuntime, meta: http.RequestMeta) needs {
+    strata_blood.engine.Engine,
+    std.sys.Clock,
+} {
+    let abandoned: Option<std.Box<ActiveFlight>> = std.sync.Shared.with_mutex(rt.inner) { mut st =>
+        if st.req_to_flight.remove(meta.request_id) is .Some(fid) {
+            st.waiting.retain { w => w.fid != fid }
+            st.ui.queued = st.waiting.len()
+            let fl = st.flights.remove(fid)
+            if fl is .Some(_) { st.m.active_streams.dec() }
+            fl
+        } else {
+            .None
+        }
+    }
+    if abandoned is .Some(fl_box) {
+        let fl = fl_box.take()
+        if fl.engine_handle != 0u64 {
+            strata_blood.engine.Engine.cancel(fl.engine_handle)
+            strata_blood.engine.Engine.release(fl.engine_handle)
+            wake_next_waiting(rt)
+        }
+        if !fl.pending_done {
+            let end_ms = unix_now_ms()
+            let end_ns = std.perf.now_ns()
+            let eng_gen = strata_blood.engine.Engine.info().gen
+            let out_str = std.text.from_utf8_lossy(fl.mon_output.view_of())
+            let rea_str = std.text.from_utf8_lossy(fl.mon_reasoning.view_of())
+            std.sync.Shared.with_mutex(rt.inner) { mut st =>
+                ui_finish_request(mut st.ui, FinishReqInfo {
+                    req_id: fl.emit.req_id_str,
+                    path: fl.emit.path,
+                    api: api_kind_name(fl.emit.kind),
+                    model: fl.emit.model,
+                    gen: eng_gen,
+                    http_status: 200u16,
+                    finish_reason: "cancelled",
+                    error_msg: "",
+                    prompt_tokens: fl.prompt_tokens_est,
+                    completion_tokens: 0u32,
+                    prompt_ms: 0.0,
+                    decode_ms: 0.0,
+                    started_ns: fl.started_ns,
+                    first_token_ns: fl.first_token_ns,
+                    got_first_token: fl.got_first_token,
+                    expert_hits: 0i64,
+                    expert_lookups: 0i64,
+                    expert_offloaded: 0i64,
+                    expert_file_reads: 0i64,
+                    output_text: out_str,
+                    reasoning_text: rea_str,
+                    response_json: "",
+                    now_ms: end_ms,
+                    now_ns: end_ns,
+                })
+            }
+        }
+    }
+}
+
+priv fn apply_common_headers(mut head: http.ResponseHead) {
+    let _: () = head.headers.set("Access-Control-Allow-Origin", "*") ?? ()
+    let _: () = head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS") ?? ()
+    let _: () = head.headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version") ?? ()
+    let _: () = head.headers.set("X-Accel-Buffering", "no") ?? ()
+}
+
+pub layer StrataExchangeShared(move rt: ServerRuntime): http.Exchange needs {
+    strata_blood.engine.Engine,
+    strata_blood.ffi.StrataDlSys,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let runtime: ServerRuntime = move rt
+    defer ServerRuntime.release(move runtime)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_exchange_request(runtime, meta, mut req)
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        apply_common_headers(mut head)
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        handle_exchange_pull(runtime, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        handle_exchange_close(runtime, meta)
+    }
+}
+
+pub layer StrataTicker(move rt: ServerRuntime): http.Ticker needs {
+    HwTelemetry,
+} {
+    let runtime: ServerRuntime = move rt
+    defer ServerRuntime.release(move runtime)
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let hw = HwTelemetry.sample()
+        let now_ns = std.perf.now_ns()
+        std.sync.Shared.with_mutex(runtime.inner) { mut st =>
+            record_tick_sample(mut st.ui, move hw, now_ns)
+        }
+        .Continue
+    }
+}

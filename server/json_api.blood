@@ -1,0 +1,1908 @@
+namespace strata_blood.server
+
+@derive(Copy, Eq, Show)
+pub enum ApiKind {
+    OpenAiChat
+    OpenAiCompletion
+    OpenAiResponses
+    AnthropicMessages
+}
+
+pub struct ApiError {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+/// Runtime shared Chat settings (`GET / POST /settings`) matching Strata WebUI.
+pub struct SharedSettings {
+    pub active: bool = false
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub top_k: Option<i64> = .None
+    pub min_p: Option<f64> = .None
+    pub max_tokens: Option<i64> = .None
+    pub repeat_penalty: Option<f64> = .None
+    pub presence_penalty: Option<f64> = .None
+    pub frequency_penalty: Option<f64> = .None
+    pub reasoning_effort: str = ""
+    pub reasoning_budget_tokens: Option<i64> = .None
+    pub enable_thinking: Option<bool> = .None
+}
+
+pub struct ParsedRequest {
+    pub kind: ApiKind
+    pub model: str
+    pub stream: bool
+    pub include_usage: bool
+    pub start_in_reasoning: bool
+    pub parse_tools: bool
+    pub chat_format: strata_blood.chat.ChatFormat = .Qwen4
+    pub json_answer: bool = false
+    pub top_logprobs: i32 = -1i32
+    pub tools: Vec<strata_blood.chat.ToolDef>
+    pub forced_opening: str
+    pub gen: strata_blood.engine.GenRequest
+}
+
+priv fn push_escaped_str_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
+    std.json.push_str_bytes(mut out, raw)
+}
+
+pub fn format_error_json(status_code: str, message: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64 + message.len())
+    b.push_str("{\"error\":{\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_str(",\"type\":")
+    std.json.push_str(mut b, status_code)
+    b.push_str(",\"code\":")
+    std.json.push_str(mut b, status_code)
+    b.push_str("}}")
+    b.to_str() ?? "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\"}}"
+}
+
+pub fn format_responses_error_json(status_code: str, message: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64 + message.len())
+    b.push_str("{\"error\":{\"type\":")
+    std.json.push_str(mut b, status_code)
+    b.push_str(",\"code\":")
+    std.json.push_str(mut b, status_code)
+    b.push_str(",\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_str("}}")
+    b.to_str() ?? "{\"error\":{\"type\":\"server_error\",\"message\":\"internal error\"}}"
+}
+
+priv fn option_fields_only(root: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte('{')
+    let cur = root
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        if f.key_eq("messages") || f.key_eq("system") || f.key_eq("tools") || f.key_eq("input") { continue }
+        if out.len() > 1u64 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(f.key_raw)
+        out.push_bytes(b"\":")
+        out.push_bytes(f.value.raw()?)
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn cursor_str_or_empty(c: Option<std.json.Cursor>) -> str fails { std.json.Bad } {
+    match c {
+        .Some(v) => if v.kind()? is .Null { "" } else { v.as_str()? }
+        .None => ""
+    }
+}
+
+priv fn extract_content_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => ""
+        .Str => c.as_str()?
+        .Array => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            let cur = c
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                if item.kind()? is .Object {
+                    let kind_s = item.str_or("type", "")?
+                    if kind_s == "text" || kind_s == "input_text" || kind_s == "output_text" || kind_s.is_empty() {
+                        if item.opt_str("text")? is .Some(t) {
+                            out.push_str(t)
+                        }
+                    } else if kind_s == "tool_result" {
+                        if item.opt_field("content")? is .Some(inner) {
+                            out.push_str(extract_content_text(inner)?)
+                        }
+                    }
+                } else if item.kind()? is .Str {
+                    out.push_str(item.as_str()?)
+                }
+            }
+            out.to_str() ?? ""
+        }
+        _ => ""
+    }
+}
+
+priv fn parse_stop_list(c: std.json.Cursor, key: str, max_count: u64) -> Vec<str> fails { std.json.Bad, ApiError } {
+    let out: Vec<str> = []
+    let .Some(sc) = c.opt_field(key)? else { return out }
+    match sc.kind()? {
+        .Null => return out
+        .Str => {
+            if key == "stop_sequences" {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "stop_sequences must be a list of strings" }
+            }
+            let s = sc.as_str()?
+            if !s.is_empty() { out.push(s) }
+        }
+        .Array => {
+            let raw_cnt: u64 = 0u64
+            let cur = sc
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                if !(item.kind()? is .Str) {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "$key must be a string or a list of strings" }
+                }
+                raw_cnt += 1u64
+                if max_count > 0u64 && raw_cnt > max_count {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "$key takes at most $max_count strings" }
+                }
+                let s = item.as_str()?
+                if !s.is_empty() { out.push(s) }
+            }
+        }
+        _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "$key must be a string or a list of strings" }
+    }
+    out
+}
+
+priv fn parse_logprobs_opt(root: std.json.Cursor) -> i32 fails { std.json.Bad, ApiError } {
+    let on: bool = match root.opt_field("logprobs")? {
+        .Some(lc) => match lc.kind()? {
+            .Null => false
+            .Bool => lc.as_bool()?
+            _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "logprobs: expected true or false" }
+        }
+        .None => false
+    }
+    let top_opt: Option<i64> = match root.opt_field("top_logprobs")? {
+        .Some(tc) => match tc.kind()? {
+            .Null => .None
+            .Number => {
+                let v = tc.as_i64()?
+                if v < 0i64 || v > 20i64 {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "top_logprobs: an integer from 0 to 20" }
+                }
+                .Some(v)
+            }
+            _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "top_logprobs: an integer from 0 to 20" }
+        }
+        .None => .None
+    }
+    if top_opt is .Some(_) && !on {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "top_logprobs: requires logprobs to be true" }
+    }
+    if !on { return -1i32 }
+    match top_opt {
+        .Some(v) => v.to_i32()
+        .None => 0i32
+    }
+}
+
+/// Parses OpenAI `logit_bias` (`{"<token_id>": float in [-100, 100]}`), matching Strata's `logit_bias.hpp`.
+priv fn parse_logit_bias(root: std.json.Cursor, n_vocab: u64) -> Vec<strata_blood.engine.LogitBiasEntry> fails { std.json.Bad, ApiError } {
+    let out: Vec<strata_blood.engine.LogitBiasEntry> = []
+    let .Some(bc) = root.opt_field("logit_bias")? else { return out }
+    match bc.kind()? {
+        .Null => return out
+        .Object => {
+            let cur = bc
+            loop {
+                let .Some(f) = cur.next_field()? else { break }
+                let k = f.key_str()?
+                let tid = std.num.parse_i64(k) catch {
+                    _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "logit_bias key '$k' must be a non-negative integer token id" }
+                }
+                if tid < 0i64 || (n_vocab > 0u64 && tid.to_u64() >= n_vocab) {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "logit_bias token id $tid is outside vocabulary" }
+                }
+                if !(f.value.kind()? is .Number) {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "logit_bias value for '$k' must be a number in [-100, 100]" }
+                }
+                let bv = f.value.as_f64()?
+                if !(bv == bv) || bv < -100.0 || bv > 100.0 {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "logit_bias value for '$k' must be between -100 and 100" }
+                }
+                out.push(strata_blood.engine.LogitBiasEntry { token_id: tid.to_i32(), bias: bv.to_f32() })
+            }
+            out
+        }
+        _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "logit_bias: expected an object mapping token ids to biases" }
+    }
+}
+
+priv fn parse_allowed_token_ids(root: std.json.Cursor, n_vocab: u64) -> Vec<i32> fails { std.json.Bad, ApiError } {
+    let out: Vec<i32> = []
+    let .Some(ac) = root.opt_field("allowed_token_ids")? else { return out }
+    match ac.kind()? {
+        .Null => return out
+        .Array => {
+            let cur = ac
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                if !(el.kind()? is .Number) {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "allowed_token_ids must be integers" }
+                }
+                let v = el.as_i64()?
+                if v < 0i64 || (n_vocab > 0u64 && v.to_u64() >= n_vocab) {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "allowed_token_ids: $v is outside vocabulary" }
+                }
+                out.push(v.to_i32())
+            }
+            out
+        }
+        _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "allowed_token_ids must be an array of integers" }
+    }
+}
+
+priv struct ParsedResponseFormat {
+    pub grammar: strata_blood.engine.GrammarSpec
+    pub rf_type: str
+    pub rf_schema: str
+}
+
+priv fn parse_response_format_obj(rf: std.json.Cursor) -> ParsedResponseFormat fails { std.json.Bad, ApiError } {
+    if rf.kind()? is .Null {
+        return ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+    }
+    if !(rf.kind()? is .Object) {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "response_format must be an object" }
+    }
+    let rtype = rf.str_or("type", "")?
+    if rtype == "text" || rtype.is_empty() {
+        return ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+    }
+    if rtype == "json_object" {
+        return ParsedResponseFormat { grammar: .JsonObject, rf_type: "json_object", rf_schema: "" }
+    }
+    if rtype == "json_schema" {
+        if rf.opt_field("json_schema")? is .Some(js) && js.kind()? is .Object {
+            if js.opt_field("schema")? is .Some(sc) {
+                let s = std.text.from_utf8_slice(sc.raw()?) ?? "{\"type\":\"object\"}"
+                return ParsedResponseFormat {
+                    grammar: .JsonSchema { schema_json: s.clone() },
+                    rf_type: "json_schema",
+                    rf_schema: s,
+                }
+            }
+        }
+        if rf.opt_field("schema")? is .Some(sc) {
+            let s = std.text.from_utf8_slice(sc.raw()?) ?? "{\"type\":\"object\"}"
+            return ParsedResponseFormat {
+                grammar: .JsonSchema { schema_json: s.clone() },
+                rf_type: "json_schema",
+                rf_schema: s,
+            }
+        }
+        return ParsedResponseFormat { grammar: .JsonObject, rf_type: "json_object", rf_schema: "" }
+    }
+    fail ApiError { status: 400u16, code: "invalid_request_error", message: "response_format.type must be text, json_object or json_schema" }
+}
+
+priv fn parse_response_format(c: std.json.Cursor) -> ParsedResponseFormat fails { std.json.Bad, ApiError } {
+    let .Some(rf) = c.opt_field("response_format")? else {
+        return ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+    }
+    parse_response_format_obj(rf)?
+}
+
+priv fn parse_anthropic_format(root: std.json.Cursor) -> ParsedResponseFormat fails { std.json.Bad, ApiError } {
+    let fmt_opt: Option<std.json.Cursor> = match root.opt_field("output_config")? {
+        .Some(oc) => if oc.kind()? is .Object { oc.opt_field("format")? } else { .None }
+        .None => .None
+    }
+    let eff_fmt: Option<std.json.Cursor> = match fmt_opt {
+        .Some(f) => .Some(f)
+        .None => root.opt_field("output_format")?
+    }
+    let .Some(fc) = eff_fmt else {
+        return ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+    }
+    if !(fc.kind()? is .Object) {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "output_config.format must be an object" }
+    }
+    let ft = fc.str_or("type", "")?
+    if ft != "json_schema" {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "output_config.format.type must be json_schema" }
+    }
+    if fc.opt_field("schema")? is .Some(sc) {
+        let s = std.text.from_utf8_slice(sc.raw()?) ?? "{\"type\":\"object\"}"
+        return ParsedResponseFormat {
+            grammar: .JsonSchema { schema_json: s.clone() },
+            rf_type: "json_schema",
+            rf_schema: s,
+        }
+    }
+    fail ApiError { status: 400u16, code: "invalid_request_error", message: "output_config.format needs a schema object" }
+}
+
+priv fn parse_openai_tools(c: std.json.Cursor) -> Vec<strata_blood.chat.ToolDef> fails { std.json.Bad } {
+    let out: Vec<strata_blood.chat.ToolDef> = []
+    let .Some(tc) = c.opt_field("tools")? else { return out }
+    if !(tc.kind()? is .Array) { return out }
+    let cur = tc
+    loop {
+        let .Some(item) = cur.next_elem()? else { break }
+        if !(item.kind()? is .Object) { continue }
+        let fn_cur = match item.opt_field("function")? {
+            .Some(f) => if f.kind()? is .Object { f } else { item }
+            .None => item
+        }
+        let .Some(name) = fn_cur.opt_str("name")? else { continue }
+        let desc = fn_cur.str_or("description", "")?
+        let params: str = match fn_cur.opt_field("parameters")? {
+            .Some(pc) => std.text.from_utf8_slice(pc.raw()?) ?? "{}"
+            .None => match fn_cur.opt_field("input_schema")? {
+                .Some(ic) => std.text.from_utf8_slice(ic.raw()?) ?? "{}"
+                .None => "{}"
+            }
+        }
+        out.push(strata_blood.chat.ToolDef { name, description: desc, parameters_json: params })
+    }
+    out
+}
+
+priv fn parse_message_tool_calls(calls: Option<std.json.Cursor>) -> Vec<strata_blood.chat.HistoryToolCall> fails { std.json.Bad } {
+    let out: Vec<strata_blood.chat.HistoryToolCall> = []
+    let .Some(tc_arr) = calls else { return out }
+    if !(tc_arr.kind()? is .Array) { return out }
+    let cur = tc_arr
+    loop {
+        let .Some(el) = cur.next_elem()? else { break }
+        if !(el.kind()? is .Object) { continue }
+        let cid = el.str_or("id", "")?
+        let fn_cur = match el.opt_field("function")? {
+            .Some(f) => if f.kind()? is .Object { f } else { el }
+            .None => el
+        }
+        let .Some(name) = fn_cur.opt_str("name")? else { continue }
+        if name.is_empty() { continue }
+        let args_str: str = match fn_cur.opt_field("arguments")? {
+            .Some(ac) => match ac.kind()? {
+                .Str => ac.as_str()?
+                .Object => std.text.from_utf8_slice(ac.raw()?) ?? "{}"
+                _ => "{}"
+            }
+            .None => "{}"
+        }
+        out.push(strata_blood.chat.HistoryToolCall { id: cid, name, arguments_json: args_str })
+    }
+    out
+}
+
+priv fn parse_tool_choice(root: std.json.Cursor) -> strata_blood.chat.ToolChoice fails { std.json.Bad, ApiError } {
+    let .Some(tc) = root.opt_field("tool_choice")? else { return .Auto }
+    match tc.kind()? {
+        .Null => .Auto
+        .Str => {
+            let s = tc.as_str()?
+            if s == "auto" { return .Auto }
+            if s == "none" { return .None }
+            if s == "required" || s == "any" { return .Required }
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_choice: unsupported value '$s'" }
+        }
+        .Object => {
+            let kind = tc.str_or("type", "")?
+            if kind == "auto" { return .Auto }
+            if kind == "none" { return .None }
+            if kind == "required" || kind == "any" { return .Required }
+            if kind == "function" || kind == "tool" || kind == "custom" {
+                let fn_name: Option<str> = match tc.opt_field("function")? {
+                    .Some(f) => if f.kind()? is .Object { f.opt_str("name")? } else { .None }
+                    .None => .None
+                }
+                let name = match fn_name {
+                    .Some(n) => n
+                    .None => tc.str_or("name", "")?
+                }
+                if name.is_empty() {
+                    fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_choice: named tool choice requires non-empty name" }
+                }
+                return .Named { name }
+            }
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_choice: unsupported object type '$kind'" }
+        }
+        _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_choice: expected string or object" }
+    }
+}
+
+priv fn validate_tool_choice(choice: strata_blood.chat.ToolChoice, tools: [strata_blood.chat.ToolDef]) fails { ApiError } {
+    match choice {
+        .Auto | .None => ()
+        .Required => {
+            if tools.len() == 0u64 {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_choice: 'required' requires at least one tool" }
+            }
+        }
+        .Named { name } => {
+            let found = for t in tools {
+                if t.name == name { break true }
+            } else {
+                false
+            }
+            if !found {
+                fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_choice: tool '$name' is not declared in 'tools'" }
+            }
+        }
+    }
+}
+
+priv fn clone_tools(tools: [strata_blood.chat.ToolDef]) -> Vec<strata_blood.chat.ToolDef> {
+    let out: Vec<strata_blood.chat.ToolDef> = Vec.with_capacity<strata_blood.chat.ToolDef>(tools.len())
+    for t in tools {
+        out.push(strata_blood.chat.ToolDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_json: t.parameters_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn clamp_max_tokens(raw: i64) -> u32 {
+    if raw <= 0i64 { return 0u32 } // 0 means "remaining context room" in Strata
+    if raw > 524_288i64 { return 524_288u32 }
+    raw.to_u32()
+}
+
+priv struct ParsedReasoningKw {
+    enable_thinking: Option<bool>
+    reasoning_effort: str
+    preserve_thinking: bool
+    hold_tokens: i64
+}
+
+priv fn parse_openai_reasoning_kw(root: std.json.Cursor, shared: SharedSettings) -> ParsedReasoningKw fails { std.json.Bad, ApiError } {
+    let enable_thinking: Option<bool> = if shared.active { shared.enable_thinking } else { .None }
+    let reasoning_effort: str = if shared.active { shared.reasoning_effort.clone() } else { "" }
+    let preserve_thinking = true
+    let hold_tokens: i64 = if shared.active { shared.reasoning_budget_tokens ?? 0i64 } else { 0i64 }
+
+    if root.opt_field("reasoning_budget_tokens")? is .Some(rbt) && rbt.kind()? is .Number {
+        let bv = rbt.as_i64()?
+        if bv == 0i64 { enable_thinking = .Some(false) } else if bv > 0i64 { hold_tokens = bv }
+    }
+    if root.opt_field("reasoning_budget")? is .Some(rb) && rb.kind()? is .Number {
+        let bv = rb.as_i64()?
+        if bv == 0i64 { enable_thinking = .Some(false) }
+        else if bv > 0i64 { hold_tokens = bv }
+        else if bv < 0i64 { reasoning_effort = "xhigh" }
+    }
+    if root.opt_field("reasoning_effort")? is .Some(rec) {
+        match rec.kind()? {
+            .Str => {
+                let s = rec.as_str()?
+                if !s.is_empty() { reasoning_effort = s }
+            }
+            .Bool => if !rec.as_bool()? { enable_thinking = .Some(false) }
+            _ => ()
+        }
+    }
+    if root.opt_field("reasoning")? is .Some(rc) && rc.kind()? is .Object {
+        if rc.opt_str("effort")? is .Some(ec) && !ec.is_empty() {
+            reasoning_effort = ec
+        }
+        if rc.opt_bool("enabled")? is .Some(false) {
+            enable_thinking = .Some(false)
+        }
+        if rc.opt_i64("max_tokens")? is .Some(mt) && mt > 0i64 {
+            hold_tokens = mt
+        }
+    }
+    if root.opt_bool("enable_thinking")? is .Some(etv) {
+        enable_thinking = .Some(etv)
+    }
+    if root.opt_field("chat_template_kwargs")? is .Some(ctk) {
+        if ctk.kind()? is .Null {
+            ()
+        } else if !(ctk.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "chat_template_kwargs must be an object" }
+        } else {
+            if ctk.opt_str("reasoning_effort")? is .Some(ec) && !ec.is_empty() {
+                reasoning_effort = ec
+            }
+            if ctk.opt_bool("enable_thinking")? is .Some(et) {
+                enable_thinking = .Some(et)
+            } else if ctk.opt_bool("thinking")? is .Some(tv) {
+                enable_thinking = .Some(tv)
+            }
+            if ctk.opt_bool("preserve_thinking")? is .Some(pt) {
+                preserve_thinking = pt
+            } else if ctk.opt_bool("preserve_reasoning")? is .Some(pr) {
+                preserve_thinking = pr
+            }
+        }
+    }
+    ParsedReasoningKw { enable_thinking, reasoning_effort, preserve_thinking, hold_tokens }
+}
+
+priv fn parse_openai_messages_arr(root: std.json.Cursor) -> Vec<strata_blood.chat.ChatMessage> fails { std.json.Bad, ApiError } {
+    let .Some(mc) = root.opt_field("messages")? else {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'messages'" }
+    }
+    if !(mc.kind()? is .Array) {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must be an array" }
+    }
+    let msgs: Vec<strata_blood.chat.ChatMessage> = []
+    let mcur = mc
+    loop {
+        let .Some(item) = mcur.next_elem()? else { break }
+        if !(item.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "each message must be an object" }
+        }
+        let role_c: Option<std.json.Cursor> = .None
+        let content_c: Option<std.json.Cursor> = .None
+        let name_c: Option<std.json.Cursor> = .None
+        let tc_id_c: Option<std.json.Cursor> = .None
+        let reason_content_c: Option<std.json.Cursor> = .None
+        let reason_c: Option<std.json.Cursor> = .None
+        let calls_c: Option<std.json.Cursor> = .None
+        let fcur = item
+        loop {
+            let .Some(f) = fcur.next_field()? else { break }
+            if role_c is .None && f.key_eq("role") { role_c = .Some(f.value) }
+            else if content_c is .None && f.key_eq("content") { content_c = .Some(f.value) }
+            else if name_c is .None && f.key_eq("name") { name_c = .Some(f.value) }
+            else if tc_id_c is .None && f.key_eq("tool_call_id") { tc_id_c = .Some(f.value) }
+            else if reason_content_c is .None && f.key_eq("reasoning_content") { reason_content_c = .Some(f.value) }
+            else if reason_c is .None && f.key_eq("reasoning") { reason_c = .Some(f.value) }
+            else if calls_c is .None && f.key_eq("tool_calls") { calls_c = .Some(f.value) }
+        }
+        let role: str = match role_c {
+            .Some(rc) => if rc.kind()? is .Null { "user" } else { rc.as_str()? }
+            .None => "user"
+        }
+        let content = match content_c {
+            .Some(cc) => extract_content_text(cc)?
+            .None => ""
+        }
+        let name = cursor_str_or_empty(name_c)?
+        let tc_id = cursor_str_or_empty(tc_id_c)?
+        let has_rc: bool = match reason_content_c {
+            .Some(rcc) => !(rcc.kind()? is .Null)
+            .None => false
+        }
+        let reasoning = cursor_str_or_empty(if has_rc { reason_content_c } else { reason_c })?
+        let hist_tcs = parse_message_tool_calls(calls_c)?
+        msgs.push(strata_blood.chat.ChatMessage {
+            role,
+            content,
+            name,
+            tool_call_id: tc_id,
+            reasoning,
+            tool_calls: move hist_tcs,
+        })
+    }
+    if msgs.len() == 0u64 {
+        fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must not be empty" }
+    }
+    msgs
+}
+
+/// Applies Qwen4 model-card sampling defaults (matching `serve/qwen4_dialect.py`):
+/// thinking ON: temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence=0.0
+/// thinking OFF: temp=0.7, top_p=0.8, top_k=20, min_p=0.0, presence=1.5
+priv fn build_sampling_params(
+    root: std.json.Cursor,
+    thinking_on: bool,
+    shared: SharedSettings,
+    default_max: i64,
+) -> strata_blood.engine.SamplingParams fails { std.json.Bad } {
+    let def_temp: f64 = if thinking_on { 1.0 } else { 0.7 }
+    let def_top_p: f64 = if thinking_on { 0.95 } else { 0.8 }
+    let def_pres: f64 = if thinking_on { 0.0 } else { 1.5 }
+    let sh_temp = if shared.active { shared.temperature ?? def_temp } else { def_temp }
+    let sh_top_p = if shared.active { shared.top_p ?? def_top_p } else { def_top_p }
+    let sh_top_k = if shared.active { shared.top_k ?? 20i64 } else { 20i64 }
+    let sh_min_p = if shared.active { shared.min_p ?? 0.0 } else { 0.0 }
+    let sh_rep = if shared.active { shared.repeat_penalty ?? 1.0 } else { 1.0 }
+    let sh_pres = if shared.active { shared.presence_penalty ?? def_pres } else { def_pres }
+    let sh_freq = if shared.active { shared.frequency_penalty ?? 0.0 } else { 0.0 }
+    let sh_max = if shared.active { shared.max_tokens ?? default_max } else { default_max }
+
+    let raw_max: i64 = root.opt_i64("max_completion_tokens")?
+        ?? (root.opt_i64("max_output_tokens")?
+        ?? (root.opt_i64("max_tokens")? ?? sh_max))
+    let rep: f64 = root.opt_f64("repetition_penalty")? ?? (root.opt_f64("repeat_penalty")? ?? sh_rep)
+    let pen_n: i64 = root.opt_i64("penalty_last_n")? ?? (root.opt_i64("repeat_last_n")? ?? 0i64)
+    strata_blood.engine.SamplingParams {
+        temperature: (root.opt_f64("temperature")? ?? sh_temp).to_f32(),
+        top_p: (root.opt_f64("top_p")? ?? sh_top_p).to_f32(),
+        top_k: (root.opt_i64("top_k")? ?? sh_top_k).to_i32(),
+        min_p: (root.opt_f64("min_p")? ?? sh_min_p).to_f32(),
+        repeat_penalty: rep.to_f32(),
+        presence_penalty: (root.opt_f64("presence_penalty")? ?? sh_pres).to_f32(),
+        frequency_penalty: (root.opt_f64("frequency_penalty")? ?? sh_freq).to_f32(),
+        penalty_last_n: pen_n.to_i32(),
+        seed: root.opt_u64("seed")? ?? 0u64,
+        max_tokens: clamp_max_tokens(raw_max),
+    }
+}
+
+/// Renders `/apply-template` JSON body.
+pub fn render_apply_template_json(
+    body: [u8],
+    chat_format: strata_blood.chat.ChatFormat,
+    shared: SharedSettings,
+) -> str fails { ApiError } {
+    try {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
+        let msgs = parse_openai_messages_arr(body_root)?
+        let raw_tools = parse_openai_tools(body_root)?
+        let choice = parse_tool_choice(root)?
+        validate_tool_choice(choice, raw_tools)?
+        let active_tools: Vec<strata_blood.chat.ToolDef> = match choice {
+            .None => []
+            _ => move raw_tools
+        }
+        let rf = parse_response_format(root)?
+        let rkw = parse_openai_reasoning_kw(root, shared)?
+        let add_gen = root.bool_or("add_generation_prompt", true)?
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
+        let _ = strata_blood.chat.format_chat_segments(
+            msgs,
+            strata_blood.chat.TemplateOptions {
+                format: chat_format,
+                enable_thinking: rkw.enable_thinking,
+                reasoning_effort: rkw.reasoning_effort,
+                add_generation_prompt: add_gen,
+                tools: move active_tools,
+                forced_opening: "",
+                response_format_type: rf.rf_type,
+                response_format_schema: rf.rf_schema,
+                preserve_thinking: rkw.preserve_thinking,
+            },
+            mut prompt_buf,
+        )
+        let out = std.bytes.Bytes.with_capacity(prompt_buf.len() + 32u64)
+        out.push_str("{\"prompt\":")
+        std.json.push_str_bytes(mut out, prompt_buf.view_of())
+        out.push_byte('}')
+        out.to_str() ?? "{\"prompt\":\"\"}"
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+/// Parses OpenAI `POST /v1/chat/completions`.
+pub fn parse_openai_chat(
+    body: [u8],
+    default_model: str,
+    chat_format: strata_blood.chat.ChatFormat,
+    n_vocab: u64,
+    shared: SharedSettings,
+) -> ParsedRequest fails { ApiError } {
+    try {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
+        if root.opt_i64("n")? is .Some(n_val) && n_val != 1i64 {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "n: only 1 choice per request is supported" }
+        }
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+        let include_usage: bool = match root.opt_field("stream_options")? {
+            .Some(so) => if so.kind()? is .Object { so.bool_or("include_usage", false)? && stream } else { false }
+            .None => false
+        }
+        let msgs = parse_openai_messages_arr(body_root)?
+        let raw_tools = parse_openai_tools(body_root)?
+        let choice = parse_tool_choice(root)?
+        validate_tool_choice(choice, raw_tools)?
+        let active_tools: Vec<strata_blood.chat.ToolDef> = match choice {
+            .None => []
+            _ => move raw_tools
+        }
+        let has_tools = active_tools.len() > 0u64
+        let forced_op = strata_blood.chat.forced_tool_opening(choice, active_tools)
+
+        let rkw = parse_openai_reasoning_kw(root, shared)?
+        let thinking_on = strata_blood.chat.dialect_starts_in_reasoning(chat_format, rkw.enable_thinking, rkw.reasoning_effort)
+        let prompt_forced: str = if !thinking_on { forced_op.clone() } else { "" }
+        let after_think_forced: str = if thinking_on { forced_op.clone() } else { "" }
+
+        let rf = parse_response_format(root)?
+        let json_ans = rf.rf_type == "json_object" || rf.rf_type == "json_schema"
+        let top_lp = parse_logprobs_opt(root)?
+        let biases = parse_logit_bias(root, n_vocab)?
+        let allowed = parse_allowed_token_ids(root, n_vocab)?
+        let stop = parse_stop_list(root, "stop", 4u64)?
+        let draft_ov = root.str_or("draft", "")?
+
+        let tools_for_parser = clone_tools(active_tools)
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
+        let segs = strata_blood.chat.format_chat_segments(
+            msgs,
+            strata_blood.chat.TemplateOptions {
+                format: chat_format,
+                enable_thinking: rkw.enable_thinking,
+                reasoning_effort: rkw.reasoning_effort,
+                add_generation_prompt: true,
+                tools: move active_tools,
+                forced_opening: prompt_forced.clone(),
+                response_format_type: rf.rf_type,
+                response_format_schema: rf.rf_schema,
+                preserve_thinking: rkw.preserve_thinking,
+            },
+            mut prompt_buf,
+        )
+        let prompt = prompt_buf.to_str() ?? ""
+        let sp = build_sampling_params(root, thinking_on, shared, 0i64)?
+
+        ParsedRequest {
+            kind: .OpenAiChat,
+            model,
+            stream,
+            include_usage,
+            start_in_reasoning: thinking_on,
+            parse_tools: has_tools,
+            chat_format,
+            json_answer: json_ans,
+            top_logprobs: top_lp,
+            tools: move tools_for_parser,
+            forced_opening: prompt_forced,
+            gen: strata_blood.engine.GenRequest {
+                prompt,
+                prompt_segments: move segs,
+                sampling: sp,
+                grammar: rf.grammar,
+                stop,
+                enable_thinking: thinking_on,
+                forced_after_think: after_think_forced,
+                top_logprobs: top_lp,
+                hold_tokens: rkw.hold_tokens,
+                logit_biases: move biases,
+                allowed_tokens: move allowed,
+                draft_override: draft_ov,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+/// Parses OpenAI `POST /v1/completions` and `/completion`.
+pub fn parse_openai_completion(body: [u8], default_model: str, n_vocab: u64, shared: SharedSettings) -> ParsedRequest fails { ApiError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+        let .Some(pc) = root.opt_field("prompt")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'prompt'" }
+        }
+        let prompt = extract_content_text(pc)?
+        let sp = build_sampling_params(root, false, shared, 256i64)?
+        if root.opt_i64("n_predict")? is .Some(np) && np > 0i64 {
+            sp.max_tokens = clamp_max_tokens(np)
+        }
+        let stop = parse_stop_list(root, "stop", 4u64)?
+        let biases = parse_logit_bias(root, n_vocab)?
+        ParsedRequest {
+            kind: .OpenAiCompletion,
+            model,
+            stream,
+            include_usage: false,
+            start_in_reasoning: false,
+            parse_tools: false,
+            tools: [],
+            forced_opening: "",
+            gen: strata_blood.engine.GenRequest {
+                prompt,
+                sampling: sp,
+                grammar: .None,
+                stop,
+                enable_thinking: false,
+                logit_biases: move biases,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+/// Parses OpenAI `POST /v1/responses` (Responses API -> internal chat representation).
+pub fn parse_openai_responses(
+    body: [u8],
+    default_model: str,
+    chat_format: strata_blood.chat.ChatFormat,
+    n_vocab: u64,
+    shared: SharedSettings,
+) -> ParsedRequest fails { ApiError } {
+    try {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+
+        let msgs: Vec<strata_blood.chat.ChatMessage> = []
+        if root.opt_str("instructions")? is .Some(inst) && !inst.is_empty() {
+            msgs.push(strata_blood.chat.ChatMessage { role: "system", content: inst })
+        }
+        let .Some(inp) = body_root.opt_field("input")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'input'" }
+        }
+        match inp.kind()? {
+            .Str => {
+                msgs.push(strata_blood.chat.ChatMessage { role: "user", content: inp.as_str()? })
+            }
+            .Array => {
+                let cur = inp
+                loop {
+                    let .Some(item) = cur.next_elem()? else { break }
+                    if item.kind()? is .Str {
+                        msgs.push(strata_blood.chat.ChatMessage { role: "user", content: item.as_str()? })
+                        continue
+                    }
+                    if !(item.kind()? is .Object) { continue }
+                    let itype = item.str_or("type", "message")?
+                    if itype == "function_call" {
+                        let cid = item.str_or("call_id", item.str_or("id", "")?)?
+                        let name = item.str_or("name", "")?
+                        let args = item.str_or("arguments", "{}")?
+                        msgs.push(strata_blood.chat.ChatMessage {
+                            role: "assistant",
+                            content: "",
+                            tool_calls: [strata_blood.chat.HistoryToolCall { id: cid, name, arguments_json: args }],
+                        })
+                    } else if itype == "function_call_output" {
+                        let cid = item.str_or("call_id", "")?
+                        let out_s = match item.opt_field("output")? {
+                            .Some(oc) => extract_content_text(oc)?
+                            .None => ""
+                        }
+                        msgs.push(strata_blood.chat.ChatMessage {
+                            role: "tool",
+                            content: out_s,
+                            tool_call_id: cid,
+                        })
+                    } else {
+                        let role = item.str_or("role", "user")?
+                        let content = match item.opt_field("content")? {
+                            .Some(cc) => extract_content_text(cc)?
+                            .None => ""
+                        }
+                        msgs.push(strata_blood.chat.ChatMessage { role, content })
+                    }
+                }
+            }
+            _ => fail ApiError { status: 400u16, code: "invalid_request_error", message: "'input' must be a string or array" }
+        }
+        if msgs.len() == 0u64 {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'input' must not be empty" }
+        }
+
+        let raw_tools = parse_openai_tools(body_root)?
+        let choice = parse_tool_choice(root)?
+        validate_tool_choice(choice, raw_tools)?
+        let active_tools: Vec<strata_blood.chat.ToolDef> = match choice {
+            .None => []
+            _ => move raw_tools
+        }
+        let has_tools = active_tools.len() > 0u64
+        let forced_op = strata_blood.chat.forced_tool_opening(choice, active_tools)
+        let rkw = parse_openai_reasoning_kw(root, shared)?
+        let thinking_on = strata_blood.chat.dialect_starts_in_reasoning(chat_format, rkw.enable_thinking, rkw.reasoning_effort)
+        let prompt_forced: str = if !thinking_on { forced_op.clone() } else { "" }
+        let after_think_forced: str = if thinking_on { forced_op.clone() } else { "" }
+
+        // text.format structured output
+        let rf = match root.opt_field("text")? {
+            .Some(tc) => if tc.kind()? is .Object {
+                match tc.opt_field("format")? {
+                    .Some(fc) => parse_response_format_obj(fc)?
+                    .None => ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+                }
+            } else {
+                ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+            }
+            .None => ParsedResponseFormat { grammar: .None, rf_type: "", rf_schema: "" }
+        }
+        let json_ans = rf.rf_type == "json_object" || rf.rf_type == "json_schema"
+        let biases = parse_logit_bias(root, n_vocab)?
+        let tools_for_parser = clone_tools(active_tools)
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
+        let segs = strata_blood.chat.format_chat_segments(
+            msgs,
+            strata_blood.chat.TemplateOptions {
+                format: chat_format,
+                enable_thinking: rkw.enable_thinking,
+                reasoning_effort: rkw.reasoning_effort,
+                add_generation_prompt: true,
+                tools: move active_tools,
+                forced_opening: prompt_forced.clone(),
+                response_format_type: rf.rf_type,
+                response_format_schema: rf.rf_schema,
+                preserve_thinking: rkw.preserve_thinking,
+            },
+            mut prompt_buf,
+        )
+        let prompt = prompt_buf.to_str() ?? ""
+        let sp = build_sampling_params(root, thinking_on, shared, 0i64)?
+
+        ParsedRequest {
+            kind: .OpenAiResponses,
+            model,
+            stream,
+            include_usage: false,
+            start_in_reasoning: thinking_on,
+            parse_tools: has_tools,
+            chat_format,
+            json_answer: json_ans,
+            top_logprobs: -1i32,
+            tools: move tools_for_parser,
+            forced_opening: prompt_forced,
+            gen: strata_blood.engine.GenRequest {
+                prompt,
+                prompt_segments: move segs,
+                sampling: sp,
+                grammar: rf.grammar,
+                stop: [],
+                enable_thinking: thinking_on,
+                forced_after_think: after_think_forced,
+                hold_tokens: rkw.hold_tokens,
+                logit_biases: move biases,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+/// Parses Anthropic `POST /v1/messages` and `/v1/messages/count_tokens`.
+pub fn parse_anthropic_messages(
+    body: [u8],
+    default_model: str,
+    chat_format: strata_blood.chat.ChatFormat,
+    shared: SharedSettings,
+) -> ParsedRequest fails { ApiError } {
+    try {
+        let body_root = std.json.Cursor.new(body)
+        if !(body_root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "request body must be a JSON object" }
+        }
+        let opt_bytes = option_fields_only(body_root)?
+        let root = std.json.Cursor.new(opt_bytes.view_of())
+        let model = root.str_or("model", default_model)?
+        let stream = root.bool_or("stream", false)?
+        let msgs: Vec<strata_blood.chat.ChatMessage> = []
+        if body_root.opt_field("system")? is .Some(sc) {
+            let sys_txt = extract_content_text(sc)?
+            if !sys_txt.is_empty() {
+                msgs.push(strata_blood.chat.ChatMessage { role: "system", content: sys_txt })
+            }
+        }
+        let .Some(mc) = body_root.opt_field("messages")? else {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing required field 'messages'" }
+        }
+        if !(mc.kind()? is .Array) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must be an array" }
+        }
+        let mcur = mc
+        loop {
+            let .Some(item) = mcur.next_elem()? else { break }
+            if !(item.kind()? is .Object) { continue }
+            let role = item.str_or("role", "user")?
+            let .Some(cc) = item.opt_field("content")? else { continue }
+            match cc.kind()? {
+                .Str => msgs.push(strata_blood.chat.ChatMessage { role, content: cc.as_str()? })
+                .Array => {
+                    let parts_buf = std.bytes.Bytes.with_capacity(128u64)
+                    let reason_buf = std.bytes.Bytes.with_capacity(64u64)
+                    let calls: Vec<strata_blood.chat.HistoryToolCall> = []
+                    let bcur = cc
+                    loop {
+                        let .Some(blk) = bcur.next_elem()? else { break }
+                        if blk.kind()? is .Str {
+                            parts_buf.push_str(blk.as_str()?)
+                            continue
+                        }
+                        if !(blk.kind()? is .Object) { continue }
+                        let btype = blk.str_or("type", "")?
+                        if btype == "text" || btype == "input_text" || btype.is_empty() {
+                            if blk.opt_str("text")? is .Some(t) { parts_buf.push_str(t) }
+                        } else if btype == "thinking" {
+                            if blk.opt_str("thinking")? is .Some(th) { reason_buf.push_str(th) }
+                        } else if btype == "tool_use" {
+                            let cname = blk.str_or("name", "")?
+                            if cname.is_empty() {
+                                fail ApiError { status: 400u16, code: "invalid_request_error", message: "tool_use block must have a name" }
+                            }
+                            let cid = blk.str_or("id", "")?
+                            let args_str: str = match blk.opt_field("input")? {
+                                .Some(ic) => match ic.kind()? {
+                                    .Object => std.text.from_utf8_slice(ic.raw()?) ?? "{}"
+                                    .Str => ic.as_str()?
+                                    _ => "{}"
+                                }
+                                .None => "{}"
+                            }
+                            calls.push(strata_blood.chat.HistoryToolCall { id: cid, name: cname, arguments_json: args_str })
+                        } else if btype == "tool_result" {
+                            let tuid = blk.str_or("tool_use_id", "")?
+                            let tcontent: str = match blk.opt_field("content")? {
+                                .Some(inner) => extract_content_text(inner)?
+                                .None => ""
+                            }
+                            msgs.push(strata_blood.chat.ChatMessage {
+                                role: "tool",
+                                content: tcontent,
+                                tool_call_id: tuid,
+                            })
+                        }
+                    }
+                    if parts_buf.len() > 0u64 || reason_buf.len() > 0u64 || calls.len() > 0u64 {
+                        msgs.push(strata_blood.chat.ChatMessage {
+                            role,
+                            content: parts_buf.to_str() ?? "",
+                            reasoning: reason_buf.to_str() ?? "",
+                            tool_calls: move calls,
+                        })
+                    }
+                }
+                _ => ()
+            }
+        }
+        if msgs.len() == 0u64 {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'messages' must not be empty" }
+        }
+        let raw_tools = parse_openai_tools(body_root)?
+        let choice = parse_tool_choice(root)?
+        validate_tool_choice(choice, raw_tools)?
+        let active_tools: Vec<strata_blood.chat.ToolDef> = match choice {
+            .None => []
+            _ => move raw_tools
+        }
+        let has_tools = active_tools.len() > 0u64
+        let forced_op = strata_blood.chat.forced_tool_opening(choice, active_tools)
+        let rf = parse_anthropic_format(root)?
+        let json_ans = rf.rf_type == "json_object" || rf.rf_type == "json_schema"
+
+        let enable_thinking: Option<bool> = .None
+        let reasoning_effort: str = ""
+        let hold_tokens: i64 = 0i64
+        if root.opt_field("thinking")? is .Some(tc) && tc.kind()? is .Object {
+            let tt = tc.str_or("type", "")?
+            if tt == "disabled" {
+                enable_thinking = .Some(false)
+                reasoning_effort = "off"
+            } else if tt == "enabled" || tt == "adaptive" {
+                enable_thinking = .Some(true)
+                if tc.opt_i64("budget_tokens")? is .Some(bt) && bt > 0i64 {
+                    hold_tokens = bt
+                    reasoning_effort = if bt <= 2048i64 { "low" } else { "high" }
+                } else {
+                    reasoning_effort = "high"
+                }
+            }
+        }
+        if root.opt_field("output_config")? is .Some(oc) && oc.kind()? is .Object {
+            if oc.opt_str("effort")? is .Some(ef) && !ef.is_empty() {
+                let norm = strata_blood.chat.qwen4_effective_effort(.None, ef)
+                if norm == "off" {
+                    enable_thinking = .Some(false)
+                    reasoning_effort = "off"
+                } else {
+                    enable_thinking = .Some(true)
+                    reasoning_effort = norm
+                }
+            }
+        }
+        let thinking_on = strata_blood.chat.dialect_starts_in_reasoning(chat_format, enable_thinking, reasoning_effort)
+        let prompt_forced: str = if !thinking_on { forced_op.clone() } else { "" }
+        let after_think_forced: str = if thinking_on { forced_op.clone() } else { "" }
+        let tools_for_parser = clone_tools(active_tools)
+        let prompt_buf = std.bytes.Bytes.with_capacity(body.len() + 512u64)
+        let segs = strata_blood.chat.format_chat_segments(
+            msgs,
+            strata_blood.chat.TemplateOptions {
+                format: chat_format,
+                enable_thinking,
+                reasoning_effort,
+                add_generation_prompt: true,
+                tools: move active_tools,
+                forced_opening: prompt_forced.clone(),
+                response_format_type: rf.rf_type,
+                response_format_schema: rf.rf_schema,
+            },
+            mut prompt_buf,
+        )
+        let prompt = prompt_buf.to_str() ?? ""
+        let sp = build_sampling_params(root, thinking_on, shared, 1024i64)?
+        let stop = parse_stop_list(root, "stop_sequences", 0u64)?
+
+        ParsedRequest {
+            kind: .AnthropicMessages,
+            model,
+            stream,
+            include_usage: false,
+            start_in_reasoning: thinking_on,
+            parse_tools: has_tools,
+            chat_format,
+            json_answer: json_ans,
+            top_logprobs: -1i32,
+            tools: move tools_for_parser,
+            forced_opening: prompt_forced,
+            gen: strata_blood.engine.GenRequest {
+                prompt,
+                prompt_segments: move segs,
+                sampling: sp,
+                grammar: rf.grammar,
+                stop,
+                enable_thinking: thinking_on,
+                forced_after_think: after_think_forced,
+                hold_tokens,
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON request body" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Steady-State SSE & JSON Writers (direct into `Bytes`)
+// ---------------------------------------------------------------------------
+
+pub fn build_openai_chunk_prefix(id: [u8], created: u64, model: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(96u64 + id.len() + model.len())
+    b.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut b, id)
+    b.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    b.push_u64(created)
+    b.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut b, model)
+    b.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{")
+    b
+}
+
+pub fn write_openai_chat_sse_delta_prefixed(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    include_role: bool,
+    content: [u8],
+    reasoning: [u8],
+    finish_reason: [u8],
+) {
+    out.push_bytes(prefix)
+    if !include_role && finish_reason.len() == 0u64 {
+        if reasoning.len() == 0u64 && content.len() > 0u64 {
+            out.push_bytes(b"\"content\":")
+            push_escaped_str_bytes(mut out, content)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+        if content.len() == 0u64 && reasoning.len() > 0u64 {
+            out.push_bytes(b"\"reasoning_content\":")
+            push_escaped_str_bytes(mut out, reasoning)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+    }
+    let wrote: bool = false
+    if include_role {
+        out.push_bytes(b"\"role\":\"assistant\",\"content\":\"\"")
+        wrote = true
+    }
+    if reasoning.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"reasoning_content\":")
+        push_escaped_str_bytes(mut out, reasoning)
+        wrote = true
+    }
+    if content.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"content\":")
+        push_escaped_str_bytes(mut out, content)
+    }
+    out.push_bytes(b"},\"finish_reason\":")
+    if finish_reason.len() > 0u64 {
+        push_escaped_str_bytes(mut out, finish_reason)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_delta(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    include_role: bool,
+    content: [u8],
+    reasoning: [u8],
+    finish_reason: [u8],
+) {
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    if !include_role && finish_reason.len() == 0u64 {
+        if reasoning.len() == 0u64 && content.len() > 0u64 {
+            out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+            push_escaped_str_bytes(mut out, content)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+        if content.len() == 0u64 && reasoning.len() > 0u64 {
+            out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
+            push_escaped_str_bytes(mut out, reasoning)
+            out.push_bytes(b"},\"finish_reason\":null}]}\n\n")
+            return
+        }
+    }
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{")
+    let wrote = false
+    if include_role {
+        out.push_bytes(b"\"role\":\"assistant\",\"content\":\"\"")
+        wrote = true
+    }
+    if reasoning.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"reasoning_content\":")
+        push_escaped_str_bytes(mut out, reasoning)
+        wrote = true
+    }
+    if content.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"content\":")
+        push_escaped_str_bytes(mut out, content)
+    }
+    out.push_bytes(b"},\"finish_reason\":")
+    if finish_reason.len() > 0u64 {
+        push_escaped_str_bytes(mut out, finish_reason)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_delta_with_logprobs(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    content: [u8],
+    reasoning: [u8],
+    lp_items_json: [u8],
+) {
+    out.push_bytes(prefix)
+    let wrote = false
+    if reasoning.len() > 0u64 {
+        out.push_bytes(b"\"reasoning_content\":")
+        push_escaped_str_bytes(mut out, reasoning)
+        wrote = true
+    }
+    if content.len() > 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"\"content\":")
+        push_escaped_str_bytes(mut out, content)
+    }
+    out.push_bytes(b"},\"logprobs\":{\"content\":[")
+    out.push_bytes(lp_items_json)
+    out.push_bytes(b"]},\"finish_reason\":null}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_tool_call_prefixed(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    call_idx: u64,
+    call_id: [u8],
+    name: [u8],
+    args_json: [u8],
+) {
+    out.push_bytes(prefix)
+    out.push_bytes(b"\"tool_calls\":[{\"index\":")
+    out.push_u64(call_idx)
+    out.push_bytes(b",\"id\":")
+    push_escaped_str_bytes(mut out, call_id)
+    out.push_bytes(b",\"type\":\"function\",\"function\":{\"name\":")
+    push_escaped_str_bytes(mut out, name)
+    out.push_bytes(b",\"arguments\":")
+    push_escaped_str_bytes(mut out, args_json)
+    out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_tool_call_args_delta_prefixed(
+    mut out: std.bytes.Bytes,
+    prefix: [u8],
+    call_idx: u64,
+    args_chunk: [u8],
+) {
+    out.push_bytes(prefix)
+    out.push_bytes(b"\"tool_calls\":[{\"index\":")
+    out.push_u64(call_idx)
+    out.push_bytes(b",\"function\":{\"arguments\":")
+    push_escaped_str_bytes(mut out, args_chunk)
+    out.push_bytes(b"}}]},\"finish_reason\":null}]}\n\n")
+}
+
+pub fn write_openai_chat_sse_final_with_usage(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    finish_reason: [u8],
+    prompt_tokens: u32,
+    reused_tokens: u32,
+    completion_tokens: u32,
+    prompt_ms: f64,
+    decode_ms: f64,
+    include_usage_chunk: bool,
+) {
+    let pred_tps: f64 = if decode_ms > 0.0 { completion_tokens.to_f64() / (decode_ms / 1000.0) } else { 0.0 }
+    let prompt_tps: f64 = if prompt_ms > 0.0 { prompt_tokens.to_f64() / (prompt_ms / 1000.0) } else { 0.0 }
+    let cached_toks: u64 = if reused_tokens < prompt_tokens { reused_tokens.to_u64() } else { prompt_tokens.to_u64() }
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    push_escaped_str_bytes(mut out, finish_reason)
+    out.push_bytes(b"}]")
+    if !include_usage_chunk {
+        out.push_bytes(b",\"usage\":{\"prompt_tokens\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"completion_tokens\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"total_tokens\":")
+        out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+        out.push_bytes(b",\"prompt_tokens_details\":{\"cached_tokens\":")
+        out.push_u64(cached_toks)
+        out.push_bytes(b"}},\"timings\":{\"prompt_n\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"prompt_ms\":")
+        push_f64_1(mut out, prompt_ms)
+        out.push_bytes(b",\"prompt_per_second\":")
+        push_f64_1(mut out, prompt_tps)
+        out.push_bytes(b",\"predicted_n\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"predicted_ms\":")
+        push_f64_1(mut out, decode_ms)
+        out.push_bytes(b",\"predicted_per_second\":")
+        push_f64_1(mut out, pred_tps)
+        out.push_bytes(b",\"cache_n\":")
+        out.push_u64(cached_toks)
+        out.push_byte('}')
+    }
+    out.push_bytes(b"}\n\n")
+    if include_usage_chunk {
+        out.push_bytes(b"data: {\"id\":")
+        push_escaped_str_bytes(mut out, id)
+        out.push_bytes(b",\"object\":\"chat.completion.chunk\",\"created\":")
+        out.push_u64(created)
+        out.push_bytes(b",\"model\":")
+        push_escaped_str_bytes(mut out, model)
+        out.push_bytes(b",\"choices\":[],\"usage\":{\"prompt_tokens\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"completion_tokens\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"total_tokens\":")
+        out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+        out.push_bytes(b",\"prompt_tokens_details\":{\"cached_tokens\":")
+        out.push_u64(cached_toks)
+        out.push_bytes(b"}},\"timings\":{\"prompt_n\":")
+        out.push_u64(prompt_tokens.to_u64())
+        out.push_bytes(b",\"prompt_ms\":")
+        push_f64_1(mut out, prompt_ms)
+        out.push_bytes(b",\"prompt_per_second\":")
+        push_f64_1(mut out, prompt_tps)
+        out.push_bytes(b",\"predicted_n\":")
+        out.push_u64(completion_tokens.to_u64())
+        out.push_bytes(b",\"predicted_ms\":")
+        push_f64_1(mut out, decode_ms)
+        out.push_bytes(b",\"predicted_per_second\":")
+        push_f64_1(mut out, pred_tps)
+        out.push_bytes(b",\"cache_n\":")
+        out.push_u64(cached_toks)
+        out.push_bytes(b"}}\n\n")
+    }
+    out.push_bytes(b"data: [DONE]\n\n")
+}
+
+pub fn write_openai_completion_sse(
+    mut out: std.bytes.Bytes,
+    id: [u8],
+    created: u64,
+    model: [u8],
+    text: [u8],
+    finish_reason: [u8],
+) {
+    out.push_bytes(b"data: {\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"object\":\"text_completion\",\"created\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"choices\":[{\"index\":0,\"text\":")
+    push_escaped_str_bytes(mut out, text)
+    out.push_bytes(b",\"finish_reason\":")
+    if finish_reason.len() > 0u64 {
+        push_escaped_str_bytes(mut out, finish_reason)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"}]}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Responses API (`/v1/responses`) SSE & JSON Formatters
+// ---------------------------------------------------------------------------
+
+pub fn write_responses_sse_created(mut out: std.bytes.Bytes, resp_id: [u8], created: u64, model: [u8]) {
+    out.push_bytes(b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":")
+    push_escaped_str_bytes(mut out, resp_id)
+    out.push_bytes(b",\"object\":\"response\",\"created_at\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"status\":\"in_progress\",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"output\":[]}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":")
+    push_escaped_str_bytes(mut out, resp_id)
+    out.push_bytes(b",\"object\":\"response\",\"created_at\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"status\":\"in_progress\",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"output\":[]}}\n\n")
+}
+
+pub fn write_responses_sse_text_delta(mut out: std.bytes.Bytes, item_id: [u8], output_idx: u64, delta: [u8], is_reasoning: bool) {
+    if is_reasoning {
+        out.push_bytes(b"event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"item_id\":")
+    } else {
+        out.push_bytes(b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":")
+    }
+    push_escaped_str_bytes(mut out, item_id)
+    out.push_bytes(b",\"output_index\":")
+    out.push_u64(output_idx)
+    out.push_bytes(b",\"content_index\":0,\"delta\":")
+    push_escaped_str_bytes(mut out, delta)
+    out.push_bytes(b"}\n\n")
+}
+
+pub fn write_responses_sse_func_call(
+    mut out: std.bytes.Bytes,
+    item_id: [u8],
+    output_idx: u64,
+    call_id: [u8],
+    name: [u8],
+    args_json: [u8],
+) {
+    out.push_bytes(b"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":")
+    out.push_u64(output_idx)
+    out.push_bytes(b",\"item\":{\"id\":")
+    push_escaped_str_bytes(mut out, item_id)
+    out.push_bytes(b",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":")
+    push_escaped_str_bytes(mut out, call_id)
+    out.push_bytes(b",\"name\":")
+    push_escaped_str_bytes(mut out, name)
+    out.push_bytes(b",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":")
+    push_escaped_str_bytes(mut out, item_id)
+    out.push_bytes(b",\"output_index\":")
+    out.push_u64(output_idx)
+    out.push_bytes(b",\"delta\":")
+    push_escaped_str_bytes(mut out, args_json)
+    out.push_bytes(b"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":")
+    out.push_u64(output_idx)
+    out.push_bytes(b",\"item\":{\"id\":")
+    push_escaped_str_bytes(mut out, item_id)
+    out.push_bytes(b",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":")
+    push_escaped_str_bytes(mut out, call_id)
+    out.push_bytes(b",\"name\":")
+    push_escaped_str_bytes(mut out, name)
+    out.push_bytes(b",\"arguments\":")
+    push_escaped_str_bytes(mut out, args_json)
+    out.push_bytes(b"}}\n\n")
+}
+
+pub fn write_responses_object_json(
+    mut out: std.bytes.Bytes,
+    resp_id: [u8],
+    created: u64,
+    model: [u8],
+    status: [u8],
+    reasoning: [u8],
+    content: [u8],
+    tool_calls: [MonitorToolCall],
+    prompt_tokens: u32,
+    completion_tokens: u32,
+) {
+    out.push_bytes(b"{\"id\":")
+    push_escaped_str_bytes(mut out, resp_id)
+    out.push_bytes(b",\"object\":\"response\",\"created_at\":")
+    out.push_u64(created)
+    out.push_bytes(b",\"status\":")
+    push_escaped_str_bytes(mut out, status)
+    out.push_bytes(b",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"output\":[")
+    let wrote = false
+    if reasoning.len() > 0u64 {
+        out.push_bytes(b"{\"id\":\"rs_0\",\"type\":\"reasoning\",\"status\":\"completed\",\"content\":[{\"type\":\"reasoning_text\",\"text\":")
+        push_escaped_str_bytes(mut out, reasoning)
+        out.push_bytes(b"}],\"summary\":[]}")
+        wrote = true
+    }
+    if content.len() > 0u64 || tool_calls.len() == 0u64 {
+        if wrote { out.push_byte(',') }
+        out.push_bytes(b"{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+        push_escaped_str_bytes(mut out, content)
+        out.push_bytes(b",\"annotations\":[]}]}")
+        wrote = true
+    }
+    for i in 0u64..tool_calls.len() {
+        if wrote { out.push_byte(',') }
+        wrote = true
+        let tc = tool_calls[i]
+        out.push_bytes(b"{\"id\":\"fc_")
+        out.push_u64(i)
+        out.push_bytes(b"\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":")
+        std.json.push_str(mut out, tc.id)
+        out.push_bytes(b",\"name\":")
+        std.json.push_str(mut out, tc.name)
+        out.push_bytes(b",\"arguments\":")
+        std.json.push_str(mut out, tc.arguments)
+        out.push_byte('}')
+    }
+    out.push_bytes(b"],\"output_text\":")
+    push_escaped_str_bytes(mut out, content)
+    out.push_bytes(b",\"usage\":{\"input_tokens\":")
+    out.push_u64(prompt_tokens.to_u64())
+    out.push_bytes(b",\"output_tokens\":")
+    out.push_u64(completion_tokens.to_u64())
+    out.push_bytes(b",\"total_tokens\":")
+    out.push_u64(prompt_tokens.to_u64() + completion_tokens.to_u64())
+    out.push_bytes(b"}}")
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages SSE Formatters
+// ---------------------------------------------------------------------------
+
+pub fn write_anthropic_sse_start(mut out: std.bytes.Bytes, id: [u8], model: [u8], input_tokens: u32) {
+    out.push_bytes(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":")
+    push_escaped_str_bytes(mut out, id)
+    out.push_bytes(b",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    push_escaped_str_bytes(mut out, model)
+    out.push_bytes(b",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(input_tokens.to_u64())
+    out.push_bytes(b",\"output_tokens\":0}}}\n\n")
+}
+
+pub fn write_anthropic_sse_block_start(mut out: std.bytes.Bytes, idx: u64, kind: [u8], tool_id: [u8], tool_name: [u8]) {
+    out.push_bytes(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+    out.push_u64(idx)
+    out.push_bytes(b",\"content_block\":")
+    if kind.eq(b"thinking") {
+        out.push_bytes(b"{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}")
+    } else if kind.eq(b"tool_use") {
+        out.push_bytes(b"{\"type\":\"tool_use\",\"id\":")
+        push_escaped_str_bytes(mut out, tool_id)
+        out.push_bytes(b",\"name\":")
+        push_escaped_str_bytes(mut out, tool_name)
+        out.push_bytes(b",\"input\":{}}")
+    } else {
+        out.push_bytes(b"{\"type\":\"text\",\"text\":\"\"}")
+    }
+    out.push_bytes(b"}\n\n")
+}
+
+pub fn write_anthropic_sse_delta(mut out: std.bytes.Bytes, idx: u64, delta_type: [u8], field_name: [u8], payload: [u8]) {
+    out.push_bytes(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(idx)
+    if delta_type.eq(b"text_delta") && field_name.eq(b"text") {
+        out.push_bytes(b",\"delta\":{\"type\":\"text_delta\",\"text\":")
+    } else if delta_type.eq(b"thinking_delta") && field_name.eq(b"thinking") {
+        out.push_bytes(b",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+    } else if delta_type.eq(b"input_json_delta") && field_name.eq(b"partial_json") {
+        out.push_bytes(b",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+    } else {
+        out.push_bytes(b",\"delta\":{\"type\":")
+        push_escaped_str_bytes(mut out, delta_type)
+        out.push_byte(',')
+        push_escaped_str_bytes(mut out, field_name)
+        out.push_byte(':')
+    }
+    push_escaped_str_bytes(mut out, payload)
+    out.push_bytes(b"}}\n\n")
+}
+
+pub fn write_anthropic_sse_block_stop(mut out: std.bytes.Bytes, idx: u64) {
+    out.push_bytes(b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+    out.push_u64(idx)
+    out.push_bytes(b"}\n\n")
+}
+
+pub fn write_anthropic_sse_finish_ex(
+    mut out: std.bytes.Bytes,
+    stop_reason: [u8],
+    stop_sequence: [u8],
+    input_tokens: u32,
+    output_tokens: u32,
+) {
+    out.push_bytes(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+    push_escaped_str_bytes(mut out, stop_reason)
+    out.push_bytes(b",\"stop_sequence\":")
+    if stop_sequence.len() > 0u64 {
+        push_escaped_str_bytes(mut out, stop_sequence)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b"},\"usage\":{\"input_tokens\":")
+    out.push_u64(input_tokens.to_u64())
+    out.push_bytes(b",\"output_tokens\":")
+    out.push_u64(output_tokens.to_u64())
+    out.push_bytes(b"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Strata Health, Models, Props, Settings, Config JSON Formatters
+// ---------------------------------------------------------------------------
+
+pub fn format_health_json(info: strata_blood.engine.ModelInfo, has_api_key: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"status\":\"ok\",\"max_context\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"model\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"family\":")
+    std.json.push_str(mut b, info.family)
+    b.push_str(",\"images\":false,\"api_key\":")
+    b.push_str(if has_api_key { "true" } else { "false" })
+    b.push_str(",\"image_generation\":false,\"loaded\":")
+    b.push_str(if info.loaded { "true" } else { "false" })
+    b.push_str(",\"service\":\"strata\"}")
+    b.to_str() ?? "{\"status\":\"ok\"}"
+}
+
+pub fn push_model_entry_json(
+    mut b: std.bytes.Bytes,
+    id: str,
+    alias_of: str,
+    aliases: [str],
+    info: strata_blood.engine.ModelInfo,
+    created: u64,
+) {
+    b.push_str("{\"id\":")
+    std.json.push_str(mut b, id)
+    b.push_str(",\"object\":\"model\",\"created\":")
+    b.push_u64(created)
+    b.push_str(",\"owned_by\":\"strata\",\"status\":{\"value\":")
+    b.push_str(if info.loaded { "\"loaded\"" } else { "\"unloaded\"" })
+    b.push_str("},\"max_model_len\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"context_length\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"max_context_length\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"limit\":{\"context\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"output\":")
+    b.push_u64(info.context_length)
+    b.push_str("},\"meta\":{\"n_ctx\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"llamaswap\":{\"max_output_tokens\":")
+    b.push_u64(info.context_length)
+    b.push_str("}},\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}")
+    if !alias_of.is_empty() {
+        b.push_str(",\"alias_of\":")
+        std.json.push_str(mut b, alias_of)
+    }
+    if aliases.len() > 0u64 {
+        b.push_str(",\"aliases\":[")
+        for i in 0u64..aliases.len() {
+            if i > 0u64 { b.push_byte(',') }
+            std.json.push_str(mut b, aliases[i])
+        }
+        b.push_byte(']')
+    }
+    b.push_byte('}')
+}
+
+pub fn format_models_json(info: strata_blood.engine.ModelInfo, aliases: [str], created: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"object\":\"list\",\"data\":[")
+    push_model_entry_json(mut b, info.model_id, "", aliases, info, created)
+    for al in aliases {
+        b.push_byte(',')
+        push_model_entry_json(mut b, al, info.model_id, aliases, info, created)
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{\"object\":\"list\",\"data\":[]}"
+}
+
+pub fn format_props_json(info: strata_blood.engine.ModelInfo, shared: SharedSettings) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"default_generation_settings\":{\"n_ctx\":")
+    b.push_u64(info.context_length)
+    b.push_str(",\"params\":{\"temperature\":")
+    push_f64_2(mut b, if shared.active { shared.temperature ?? 1.0 } else { 1.0 })
+    b.push_str(",\"top_p\":")
+    push_f64_2(mut b, if shared.active { shared.top_p ?? 0.95 } else { 0.95 })
+    b.push_str(",\"top_k\":")
+    b.push_i64(if shared.active { shared.top_k ?? 20i64 } else { 20i64 })
+    b.push_str(",\"min_p\":")
+    push_f64_2(mut b, if shared.active { shared.min_p ?? 0.0 } else { 0.0 })
+    b.push_str(",\"n_predict\":")
+    b.push_i64(if shared.active { shared.max_tokens ?? -1i64 } else { -1i64 })
+    b.push_str("}},\"total_slots\":")
+    b.push_u64(info.batch_slots.to_u64())
+    b.push_str(",\"model_alias\":")
+    std.json.push_str(mut b, info.model_id)
+    b.push_str(",\"chat_template\":")
+    std.json.push_str(mut b, info.chat_template)
+    b.push_str(",\"chat_template_caps\":{\"supports_tools\":true,\"supports_tool_calls\":true,\"supports_system_role\":true,\"supports_parallel_tool_calls\":true,\"supports_thinking\":true},\"modalities\":{\"vision\":false},\"models_autoload\":")
+    b.push_str(if info.auto_load { "true" } else { "false" })
+    b.push_str(",\"is_sleeping\":")
+    b.push_str(if info.loaded { "false" } else { "true" })
+    if !info.model_path.is_empty() {
+        b.push_str(",\"model_path\":")
+        std.json.push_str(mut b, info.model_path)
+    }
+    b.push_str(",\"build_info\":")
+    std.json.push_str(mut b, "Strata ${info.engine_version}")
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+pub fn format_settings_json(s: SharedSettings) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"shared\":")
+    b.push_str(if s.active { "true" } else { "false" })
+    b.push_str(",\"defaults\":{")
+    let wrote = false
+    if s.active {
+        if s.temperature is .Some(v) {
+            b.push_str("\"temperature\":")
+            push_f64_2(mut b, v)
+            wrote = true
+        }
+        if s.top_p is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"top_p\":")
+            push_f64_2(mut b, v)
+            wrote = true
+        }
+        if s.top_k is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"top_k\":")
+            b.push_i64(v)
+            wrote = true
+        }
+        if s.min_p is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"min_p\":")
+            push_f64_2(mut b, v)
+            wrote = true
+        }
+        if s.max_tokens is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"max_tokens\":")
+            b.push_i64(v)
+            wrote = true
+        }
+        if s.repeat_penalty is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"repetition_penalty\":")
+            push_f64_2(mut b, v)
+            wrote = true
+        }
+        if s.presence_penalty is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"presence_penalty\":")
+            push_f64_2(mut b, v)
+            wrote = true
+        }
+        if s.frequency_penalty is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"frequency_penalty\":")
+            push_f64_2(mut b, v)
+            wrote = true
+        }
+        if !s.reasoning_effort.is_empty() {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"reasoning_effort\":")
+            std.json.push_str(mut b, s.reasoning_effort)
+            wrote = true
+        }
+        if s.reasoning_budget_tokens is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"reasoning_budget_tokens\":")
+            b.push_i64(v)
+            wrote = true
+        }
+        if s.enable_thinking is .Some(v) {
+            if wrote { b.push_byte(',') }
+            b.push_str("\"enable_thinking\":")
+            b.push_str(if v { "true" } else { "false" })
+        }
+    }
+    b.push_str("}}")
+    b.to_str() ?? "{\"shared\":false,\"defaults\":{}}"
+}
+
+pub fn apply_settings_body(body: [u8]) -> SharedSettings fails { ApiError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        if !(root.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "send {\"defaults\": {...}} or {\"defaults\": null}" }
+        }
+        let dc = root.field("defaults") catch {
+            std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "missing 'defaults' field" }
+        }
+        if dc.kind()? is .Null {
+            return SharedSettings {}
+        }
+        if !(dc.kind()? is .Object) {
+            fail ApiError { status: 400u16, code: "invalid_request_error", message: "'defaults' must be an object or null" }
+        }
+        let s = SharedSettings { active: true }
+        if dc.opt_f64("temperature")? is .Some(v) { s.temperature = .Some(v) }
+        if dc.opt_f64("top_p")? is .Some(v) { s.top_p = .Some(v) }
+        if dc.opt_i64("top_k")? is .Some(v) { s.top_k = .Some(v) }
+        if dc.opt_f64("min_p")? is .Some(v) { s.min_p = .Some(v) }
+        if dc.opt_i64("max_tokens")? is .Some(v) { s.max_tokens = .Some(v) }
+        if dc.opt_f64("repetition_penalty")? is .Some(v) { s.repeat_penalty = .Some(v) }
+        else if dc.opt_f64("repeat_penalty")? is .Some(v) { s.repeat_penalty = .Some(v) }
+        if dc.opt_f64("presence_penalty")? is .Some(v) { s.presence_penalty = .Some(v) }
+        if dc.opt_f64("frequency_penalty")? is .Some(v) { s.frequency_penalty = .Some(v) }
+        if dc.opt_str("reasoning_effort")? is .Some(v) { s.reasoning_effort = v }
+        if dc.opt_i64("reasoning_budget_tokens")? is .Some(v) { s.reasoning_budget_tokens = .Some(v) }
+        if dc.opt_bool("enable_thinking")? is .Some(v) { s.enable_thinking = .Some(v) }
+        s
+    } catch {
+        std.json.Bad { .. } => fail ApiError { status: 400u16, code: "invalid_request_error", message: "malformed JSON" }
+        ApiError { status, code, message } => fail ApiError { status, code, message }
+    }
+}
+
+pub fn format_config_view_json(cfg: strata_blood.ffi.StrataRunConfig) -> str {
+    let fname: str = if cfg.config_path.is_empty() { "strata.json" } else { cfg.config_path.clone() }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"file\":")
+    std.json.push_str(mut b, fname)
+    b.push_str(",\"keys\":[{\"key\":\"reasoning_budget_tokens\",\"value\":")
+    if cfg.reasoning_budget_tokens > 0i64 { b.push_i64(cfg.reasoning_budget_tokens) } else { b.push_str("null") }
+    b.push_str(",\"kind\":\"number\",\"help\":\"Cap thinking tokens per request (0 or empty: no cap)\"},{\"key\":\"fit_max_tokens\",\"value\":")
+    b.push_str(if cfg.fit_max_tokens { "true" } else { "false" })
+    b.push_str(",\"kind\":\"bool\",\"help\":\"Shorten max_tokens to fit context\"},{\"key\":\"lazy_load\",\"value\":")
+    b.push_str(if cfg.lazy_load { "true" } else { "false" })
+    b.push_str(",\"kind\":\"bool\",\"help\":\"Start without loading the model; first request loads it\"},{\"key\":\"api_monitor\",\"value\":")
+    b.push_str(if cfg.api_monitor { "true" } else { "false" })
+    b.push_str(",\"kind\":\"bool\",\"help\":\"Keep the last 100 requests in memory for /api-monitor\"}],\"note\":\"Saved to the run config; used from the next start of the model.\"}")
+    b.to_str() ?? "{}"
+}

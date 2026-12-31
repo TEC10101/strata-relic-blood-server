@@ -1,0 +1,124 @@
+namespace strata_blood.chat
+
+test "qwen4 chat template effort levels, preserve_thinking, and tool reordering" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "first" },
+        ChatMessage {
+            role: "assistant",
+            content: "",
+            reasoning: "old thought",
+            tool_calls: [
+                HistoryToolCall { id: "c1", name: "read", arguments_json: "{\"path\":\"a.txt\"}" },
+                HistoryToolCall { id: "c2", name: "read", arguments_json: "{\"path\":\"b.txt\"}" },
+            ],
+        },
+        ChatMessage { role: "tool", content: "B", tool_call_id: "c2" },
+        ChatMessage { role: "tool", content: "A", tool_call_id: "c1" },
+        ChatMessage { role: "user", content: "second" },
+    ]
+    let out_keep = std.bytes.Bytes.with_capacity(512u64)
+    let segs_keep = format_chat_segments(
+        msgs,
+        TemplateOptions { format: .Qwen4, reasoning_effort: "high", preserve_thinking: true },
+        mut out_keep,
+    )
+    let s_keep = out_keep.to_str() ?? ""
+    assert(s_keep.starts_with("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"))
+    assert(s_keep.contains("<think>old thought</think>"))
+    // Reordered: A (c1) must appear before B (c2)
+    let pos_a = s_keep.find("<|im_start|>tool\nA\n<|im_end|>\n") catch { std.NotFound {} => 99999u64 }
+    let pos_b = s_keep.find("<|im_start|>tool\nB\n<|im_end|>\n") catch { std.NotFound {} => 0u64 }
+    assert(pos_a < pos_b)
+    assert(s_keep.ends_with("<|im_start|>assistant\n<think>"))
+    // Anti-injection check: user message content must have allow_special = false
+    let found_user_data = for seg in segs_keep {
+        if seg.text == "second" && !seg.allow_special { break true }
+    } else {
+        false
+    }
+    assert(found_user_data)
+
+    // preserve_thinking = false strips old thought before last user turn
+    let out_drop = std.bytes.Bytes.with_capacity(512u64)
+    let _ = format_chat_segments(
+        msgs,
+        TemplateOptions { format: .Qwen4, reasoning_effort: "off", preserve_thinking: false },
+        mut out_drop,
+    )
+    let s_drop = out_drop.to_str() ?? ""
+    assert(s_drop.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"))
+    assert(!s_drop.contains("old thought"))
+    assert(s_drop.ends_with("<|im_start|>assistant\n<think></think>"))
+}
+
+test "stream output parser by_id splits control marks and preserves literal tags in prose" {
+    let p = StreamOutputParser.new(ParserOpts { start_in_reasoning: true, parse_tools: true, by_id: true })
+    let rea = std.bytes.Bytes.with_capacity(128u64)
+    let txt = std.bytes.Bytes.with_capacity(128u64)
+    let tools_out: Vec<str> = []
+
+    let chunk = std.bytes.Bytes.with_capacity(128u64)
+    chunk.push_str("Lit </think> inside thought")
+    chunk.push_bytes(strata_blood.engine.CTRL_MARK_THINK_CLOSE)
+    chunk.push_str("Answer with <tool_call> prose ")
+    chunk.push_bytes(strata_blood.engine.CTRL_MARK_CALL_OPEN)
+    chunk.push_str("\n<function=read>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n")
+    chunk.push_bytes(strata_blood.engine.CTRL_MARK_CALL_CLOSE)
+
+    p.feed(chunk.view_of()) { ch, sl =>
+        match ch {
+            .Reasoning => rea.push_bytes(sl)
+            .Content => txt.push_bytes(sl)
+            .ToolCallJson => tools_out.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    p.finish { ch, sl =>
+        match ch {
+            .Reasoning => rea.push_bytes(sl)
+            .Content => txt.push_bytes(sl)
+            .ToolCallJson => tools_out.push(std.text.from_utf8_lossy(sl))
+        }
+    }
+    assert((rea.to_str() ?? "") == "Lit </think> inside thought")
+    assert((txt.to_str() ?? "") == "Answer with <tool_call> prose ")
+    assert(tools_out.len() == 1u64)
+    let tc = parse_tool_call(tools_out[0u64], [ToolDef { name: "read", parameters_json: "{\"properties\":{\"path\":{\"type\":\"string\"}}}" }])
+    assert(tc is .Some(_))
+    if tc is .Some(v) {
+        assert(v.name == "read")
+        assert(v.arguments_json == "{\"path\":\"README.md\"}")
+    }
+}
+
+test "stop matcher catches stop string split across chunks" {
+    let sm = StopMatcher.new(["STOP_NOW", "\nUser:"])
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    assert(!sm.push(b"Hello STO") { sl => out.push_bytes(sl) })
+    assert(sm.push(b"P_NOW trailing") { sl => out.push_bytes(sl) })
+    assert((out.to_str() ?? "") == "Hello ")
+    assert(sm.hit == .Some("STOP_NOW"))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parser_and_stop_step(
+    mut p: StreamOutputParser,
+    mut sm: StopMatcher,
+    delta: [u8],
+    mut sink: std.bytes.Bytes,
+) {
+    sink.clear()
+    p.feed(delta) { _, sl =>
+        let _ = sm.push(sl) { safe => sink.push_bytes(safe) }
+    }
+}
+
+test "steady-state by_id output parser and stop matcher do zero heap allocations" {
+    let p = StreamOutputParser.new(ParserOpts { start_in_reasoning: false, parse_tools: true, by_id: true })
+    let sm = StopMatcher.new(["<|im_end|>", "\nUser:"])
+    let sink = std.bytes.Bytes.with_capacity(256u64)
+    zero_alloc_parser_and_stop_step(mut p, mut sm, b"Warmup token ", mut sink)
+    for _ in 0u64..16u64 {
+        zero_alloc_parser_and_stop_step(mut p, mut sm, b"fast streaming delta ", mut sink)
+    }
+    assert(sink.len() == 21u64)
+}

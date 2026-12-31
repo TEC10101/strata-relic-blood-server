@@ -1,0 +1,129 @@
+namespace strata_blood.server
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sse_frame(mut out: std.bytes.Bytes, prefix: [u8]) {
+    out.clear()
+    write_openai_chat_sse_delta_prefixed(mut out, prefix, false, b" hello world", b"", b"")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_anthropic_sse_frame(mut out: std.bytes.Bytes) {
+    out.clear()
+    write_anthropic_sse_delta(mut out, 0u64, b"text_delta", b"text", b" hello world")
+}
+
+test "steady-state OpenAI and Anthropic SSE writers allocate zero heap memory" {
+    let prefix = build_openai_chunk_prefix(b"chatcmpl-42", 1700000000u64, b"Qwen4-35B-A3B")
+    let pview = prefix.view_of()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    zero_alloc_sse_frame(mut out, pview)
+    zero_alloc_anthropic_sse_frame(mut out)
+    for _ in 0u64..16u64 {
+        zero_alloc_sse_frame(mut out, pview)
+    }
+    assert((out.to_str() ?? "").contains("\"content\":\" hello world\""))
+    for _ in 0u64..16u64 {
+        zero_alloc_anthropic_sse_frame(mut out)
+    }
+    assert((out.to_str() ?? "").contains("\"type\":\"text_delta\""))
+}
+
+test "expert heat STRP v1 binary parser matches serve/expert_heat.py" {
+    let blob = std.bytes.Bytes.with_capacity(64u64)
+    blob.push_str("STRP")
+    blob.push_u32_le(1u32)  // version
+    blob.push_u32_le(2u32)  // layers
+    blob.push_u32_le(3u32)  // experts
+    blob.push_u32_le(4u32)  // slots
+    blob.push_u32_le(3u32)  // n_pairs
+    // Pair 0: (layer=1, expert=2) -> rank 0
+    blob.push_u16_le(1u16)
+    blob.push_u16_le(2u16)
+    // Duplicate (layer=1, expert=2) -> ignored
+    blob.push_u16_le(1u16)
+    blob.push_u16_le(2u16)
+    // Pair 2: (layer=0, expert=1) -> rank 1
+    blob.push_u16_le(0u16)
+    blob.push_u16_le(1u16)
+
+    let parsed = parse_expert_heat_blob(blob.view_of())
+    assert(parsed is .Some(_))
+    if parsed is .Some(p) {
+        assert(p.layers == 2u32)
+        assert(p.experts == 3u32)
+        assert(p.ranked == 2u32)
+        assert(p.rank.len() == 6u64)
+        assert(p.rank[0u64] == -1i32)
+        assert(p.rank[1u64] == 1i32)
+        assert(p.rank[5u64] == 0i32)
+    }
+}
+
+test "parse_openai_chat supports logit_bias, logprobs, reasoning_budget, and qwen4 defaults" {
+    let body = "{\"model\":\"Qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logit_bias\":{\"42\":-100,\"7\":2.5},\"logprobs\":true,\"top_logprobs\":5,\"reasoning_effort\":\"low\",\"reasoning_budget_tokens\":256}"
+    let parsed = parse_openai_chat(body, "Qwen4", .Qwen4, 248_320u64, SharedSettings {}) catch {
+        e => {
+            assert(false)
+            return
+        }
+    }
+    assert(parsed.top_logprobs == 5i32)
+    assert(parsed.gen.hold_tokens == 256i64)
+    assert(parsed.gen.logit_biases.len() == 2u64)
+    assert(parsed.gen.logit_biases[0u64].token_id == 42i32)
+    assert(parsed.gen.sampling.temperature == 1.0f32)
+    assert(parsed.gen.prompt.starts_with("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"))
+}
+
+test "parse_openai_responses handles string and structured input arrays" {
+    let body = "{\"model\":\"Qwen4\",\"instructions\":\"Be brief.\",\"input\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":true}"
+    let parsed = parse_openai_responses(body, "Qwen4", .Qwen4, 248_320u64, SharedSettings {}) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(parsed.kind is .OpenAiResponses)
+    assert(parsed.stream)
+    assert(parsed.gen.prompt.contains("Be brief."))
+    assert(parsed.gen.prompt.contains("hello"))
+}
+
+test "settings apply and format roundtrip" {
+    let sh = apply_settings_body(b"{\"defaults\":{\"temperature\":0.6,\"top_k\":32,\"reasoning_effort\":\"low\"}}") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(sh.active)
+    let j = format_settings_json(sh)
+    assert(j.contains("\"shared\":true"))
+    assert(j.contains("\"temperature\":0.60"))
+    assert(j.contains("\"top_k\":32"))
+    let cleared = apply_settings_body(b"{\"defaults\":null}") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(!cleared.active)
+}
+
+test "allowed_hosts DNS rebinding check matches strata-relic" {
+    let empty: [str; 0] = []
+    assert(host_header_allowed("127.0.0.1:8084", empty, "127.0.0.1", false))
+    assert(host_header_allowed("[::1]:8084", empty, "127.0.0.1", false))
+    assert(host_header_allowed("localhost:8084", empty, "127.0.0.1", false))
+    assert(host_header_allowed("app.localhost:8084", empty, "127.0.0.1", false))
+    assert(!host_header_allowed("evil.example.com:8084", empty, "127.0.0.1", false))
+    assert(host_header_allowed("evil.example.com:8084", empty, "127.0.0.1", true))
+
+    let tail: [str; 1] = [".example.ts.net"]
+    assert(host_header_allowed("workstation.example.ts.net:8084", tail, "127.0.0.1", false))
+    assert(host_header_allowed("example.ts.net", tail, "127.0.0.1", false))
+    assert(!host_header_allowed("notexample.ts.net", tail, "127.0.0.1", false))
+
+    let wild: [str; 1] = ["*"]
+    assert(host_header_allowed("anything.example.org", wild, "127.0.0.1", false))
+}

@@ -1,0 +1,132 @@
+namespace strata_blood.server
+
+priv const HEAT_MAX_LAYERS: u32 = 512u32
+priv const HEAT_MAX_EXPERTS: u32 = 4096u32
+priv const HEAT_MAX_PAIRS: u32 = 1_048_576u32
+
+pub struct ExpertHeatParsed {
+    pub layers: u32
+    pub experts: u32
+    pub ranked: u32
+    pub rank: Vec<i32>
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)
+}
+
+/// Parses Strata's binary `STRP` v1 expert profile (`serve/expert_heat.py` 1:1 parity).
+/// Layout: "STRP" (4B) + 5 little-endian uint32 (version, layers, experts, slots, n_pairs) +
+/// `n_pairs` pairs of little-endian (uint16 layer, uint16 expert) in rank order.
+pub fn parse_expert_heat_blob(blob: [u8]) -> Option<ExpertHeatParsed> {
+    if blob.len() < 24u64 { return .None }
+    if blob[0u64] != 'S' || blob[1u64] != 'T' || blob[2u64] != 'R' || blob[3u64] != 'P' {
+        return .None
+    }
+    let _ver = read_u32_le(blob, 4u64)
+    let nl = read_u32_le(blob, 8u64)
+    let ne = read_u32_le(blob, 12u64)
+    let _slots = read_u32_le(blob, 16u64)
+    let n = read_u32_le(blob, 20u64)
+    if nl == 0u32 || nl > HEAT_MAX_LAYERS || ne == 0u32 || ne > HEAT_MAX_EXPERTS {
+        return .None
+    }
+    let max_n: u64 = nl.to_u64() * ne.to_u64()
+    let cap_n: u64 = if max_n < HEAT_MAX_PAIRS.to_u64() { max_n } else { HEAT_MAX_PAIRS.to_u64() }
+    if n.to_u64() > cap_n { return .None }
+    let need_bytes: u64 = 24u64 + 4u64 * n.to_u64()
+    if blob.len() < need_bytes { return .None }
+
+    let total: u64 = nl.to_u64() * ne.to_u64()
+    let rank: Vec<i32> = Vec.filled<i32>(total, -1i32)
+    let ranked: u32 = 0u32
+    for i in 0u64..n.to_u64() {
+        let off = 24u64 + i * 4u64
+        let layer = read_u16_le(blob, off)
+        let expert = read_u16_le(blob, off + 2u64)
+        if layer < nl && expert < ne {
+            let idx = layer.to_u64() * ne.to_u64() + expert.to_u64()
+            if rank[idx] < 0i32 {
+                rank[idx] = ranked.to_i32()
+                ranked += 1u32
+            }
+        }
+    }
+    .Some(ExpertHeatParsed { layers: nl, experts: ne, ranked, rank })
+}
+
+/// Formats `GET /api/expert-heat` response `(http_status, json_body)`.
+pub fn render_expert_heat_json(profile_path: str, every_min: f64) -> (u16, str) needs {
+    std.sys.Fs,
+    strata_blood.ffi.StrataDlSys,
+} {
+    let trimmed = profile_path.trim()
+    if trimmed.is_empty() {
+        return (
+            404u16,
+            "{\"error\":{\"message\":\"this model does not save its expert profile (expert_profile_save in its config)\"}}",
+        )
+    }
+    let st = strata_blood.ffi.stat_file(trimmed)
+    let .Some((file_size, mtime_sec)) = st else {
+        let b = std.bytes.Bytes.with_capacity(96u64)
+        b.push_str("{\"configured\":true,\"every_min\":")
+        push_f64_1(mut b, every_min)
+        b.push_str(",\"saved_at\":null}")
+        return (200u16, b.to_str() ?? "{\"configured\":true,\"saved_at\":null}")
+    }
+    let max_bytes: u64 = 24u64 + 4u64 * HEAT_MAX_PAIRS.to_u64()
+    if file_size > max_bytes {
+        let b = std.bytes.Bytes.with_capacity(160u64)
+        b.push_str("{\"configured\":true,\"every_min\":")
+        push_f64_1(mut b, every_min)
+        b.push_str(",\"saved_at\":")
+        push_f64_1(mut b, mtime_sec)
+        b.push_str(",\"error\":\"the saved profile is too large to show\"}")
+        return (200u16, b.to_str() ?? "{\"configured\":true}")
+    }
+    let blob = match try std.sys.Fs.read(trimmed) {
+        .Ok(v) => v
+        .Err(_) => {
+            let b = std.bytes.Bytes.with_capacity(96u64)
+            b.push_str("{\"configured\":true,\"every_min\":")
+            push_f64_1(mut b, every_min)
+            b.push_str(",\"saved_at\":null}")
+            return (200u16, b.to_str() ?? "{\"configured\":true,\"saved_at\":null}")
+        }
+    }
+    let .Some(parsed) = parse_expert_heat_blob(blob.view_of()) else {
+        let b = std.bytes.Bytes.with_capacity(160u64)
+        b.push_str("{\"configured\":true,\"every_min\":")
+        push_f64_1(mut b, every_min)
+        b.push_str(",\"saved_at\":")
+        push_f64_1(mut b, mtime_sec)
+        b.push_str(",\"error\":\"the saved file is not an expert profile\"}")
+        return (200u16, b.to_str() ?? "{\"configured\":true}")
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64 + parsed.rank.len() * 6u64)
+    out.push_str("{\"configured\":true,\"every_min\":")
+    push_f64_1(mut out, every_min)
+    out.push_str(",\"saved_at\":")
+    push_f64_1(mut out, mtime_sec)
+    out.push_str(",\"layers\":")
+    out.push_u64(parsed.layers.to_u64())
+    out.push_str(",\"experts\":")
+    out.push_u64(parsed.experts.to_u64())
+    out.push_str(",\"ranked\":")
+    out.push_u64(parsed.ranked.to_u64())
+    out.push_str(",\"rank\":[")
+    for i in 0u64..parsed.rank.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_i64(parsed.rank[i].to_i64())
+    }
+    out.push_str("]}")
+    (200u16, out.to_str() ?? "{\"configured\":true}")
+}

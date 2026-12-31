@@ -1,0 +1,508 @@
+namespace strata_blood.chat
+
+@derive(Copy, Eq, Show)
+pub enum ChatFormat {
+    Qwen4
+    Qwen35
+    ChatMl
+}
+
+pub struct HistoryToolCall {
+    pub id: str = ""
+    pub name: str
+    pub arguments_json: str = "{}"
+}
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+    pub name: str = ""
+    pub tool_call_id: str = ""
+    pub reasoning: str = ""
+    pub tool_calls: Vec<HistoryToolCall> = []
+}
+
+pub struct ToolDef {
+    pub name: str
+    pub description: str = ""
+    pub parameters_json: str = "{}"
+}
+
+pub enum ToolChoice {
+    Auto
+    None
+    Required
+    Named { name: str }
+}
+
+pub struct TemplateOptions {
+    pub format: ChatFormat = .Qwen4
+    pub enable_thinking: Option<bool> = .None
+    pub reasoning_effort: str = ""
+    pub add_generation_prompt: bool = true
+    pub tools: Vec<ToolDef> = []
+    pub forced_opening: str = ""
+    pub response_format_type: str = ""
+    pub response_format_schema: str = ""
+    pub preserve_thinking: bool = true
+}
+
+pub fn detect_chat_format(arch: str, family: str) -> ChatFormat {
+    if family == "qwen4" || arch.contains("qwen4") { return .Qwen4 }
+    if family == "qwen35" || arch.contains("qwen35") || arch.contains("qwen3") { return .Qwen35 }
+    .ChatMl
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Resolves effective Qwen4 thinking mode (`"off" | "low" | "high" | "xhigh"`),
+/// matching `strata-relic`'s `serve/qwen4_dialect.py` (`EFFORT` map + `template_kwargs`).
+pub fn qwen4_effective_effort(enable_thinking: Option<bool>, effort: str) -> str {
+    let low = to_ascii_lower(effort.trim())
+    let norm: str = if low == "none" || low == "off" || low == "disabled" || low == "false" || low == "minimal" || low == "no_think" {
+        "off"
+    } else if low == "low" {
+        "low"
+    } else if low == "medium" || low == "high" {
+        "high"
+    } else if low == "xhigh" || low == "max" || low == "maximum" {
+        "xhigh"
+    } else {
+        ""
+    }
+    match enable_thinking {
+        .Some(false) => "off"
+        .Some(true) => if !norm.is_empty() && norm != "off" { norm } else { "high" }
+        .None => if !norm.is_empty() { norm } else { "high" }
+    }
+}
+
+pub fn dialect_starts_in_reasoning(format: ChatFormat, enable_thinking: Option<bool>, reasoning_effort: str) -> bool {
+    match format {
+        .Qwen4 => qwen4_effective_effort(enable_thinking, reasoning_effort) != "off"
+        .Qwen35 | .ChatMl => {
+            match enable_thinking {
+                .Some(false) => false
+                .Some(true) => true
+                .None => {
+                    let e = to_ascii_lower(reasoning_effort.trim())
+                    e != "off" && e != "none" && e != "disabled" && e != "false" && e != "no_think" && e != "minimal"
+                }
+            }
+        }
+    }
+}
+
+pub fn forced_tool_opening(choice: ToolChoice, tools: [ToolDef]) -> str {
+    let name_opt: Option<str> = match choice {
+        .Auto | .None => return ""
+        .Required => if tools.len() == 1u64 { .Some(tools[0u64].name.clone()) } else { .None }
+        .Named { name } => .Some(name.clone())
+    }
+    match name_opt {
+        .Some(n) => "<tool_call>\n<function=$n>\n"
+        .None => "<tool_call>\n"
+    }
+}
+
+pub fn push_seg(mut segs: Vec<strata_blood.engine.PromptSegment>, text: str, allow_special: bool) {
+    if text.is_empty() { return }
+    segs.push(strata_blood.engine.PromptSegment { text: text.clone(), allow_special })
+}
+
+priv fn push_json_py_spaced(mut out: std.bytes.Bytes, c: std.json.Cursor) fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => out.push_str("null")
+        .Bool => out.push_str(if c.as_bool()? { "true" } else { "false" })
+        .Number => out.push_bytes(c.raw()?)
+        .Str => std.json.push_str(mut out, c.as_str()?)
+        .Array => {
+            out.push_byte('[')
+            let cur = c
+            let first = true
+            loop {
+                let .Some(el) = cur.next_elem()? else { break }
+                if !first { out.push_str(", ") }
+                first = false
+                push_json_py_spaced(mut out, el)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let cur = c
+            let first = true
+            loop {
+                let .Some(f) = cur.next_field()? else { break }
+                if !first { out.push_str(", ") }
+                first = false
+                std.json.push_str(mut out, f.key_str()?)
+                out.push_str(": ")
+                push_json_py_spaced(mut out, f.value)?
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn format_json_py_spaced(raw_json: str) -> str {
+    if raw_json.is_empty() { return "{}" }
+    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 32u64)
+    let ok = try {
+        let cur = std.json.Cursor.new(raw_json)
+        push_json_py_spaced(mut out, cur)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { out.to_str() ?? raw_json.clone() } else { raw_json.clone() }
+}
+
+priv fn push_qwen4_tools_block_segs(tools: [ToolDef], mut segs: Vec<strata_blood.engine.PromptSegment>) {
+    if tools.len() == 0u64 { return }
+    push_seg(
+        mut segs,
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        true,
+    )
+    for t in tools {
+        let tb = std.bytes.Bytes.with_capacity(256u64)
+        tb.push_str("{\"type\": \"function\", \"function\": {\"name\": ")
+        std.json.push_str(mut tb, t.name)
+        tb.push_str(", \"description\": ")
+        std.json.push_str(mut tb, t.description)
+        tb.push_str(", \"parameters\": ")
+        if t.parameters_json.is_empty() {
+            tb.push_str("{}")
+        } else {
+            tb.push_str(format_json_py_spaced(t.parameters_json))
+        }
+        tb.push_str("}}")
+        push_seg(mut segs, tb.to_str() ?? "{}", false)
+        push_seg(mut segs, "\n", true)
+    }
+    push_seg(mut segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", true)
+    push_seg(mut segs, "<tool_call>\n", true)
+    push_seg(
+        mut segs,
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+        false,
+    )
+    push_seg(mut segs, "</tool_call>", true)
+}
+
+priv fn push_qwen4_history_tool_call(tc: HistoryToolCall, mut segs: Vec<strata_blood.engine.PromptSegment>) {
+    let body = std.bytes.Bytes.with_capacity(128u64 + tc.arguments_json.len())
+    body.push_str("<function=")
+    body.push_str(tc.name)
+    body.push_str(">\n")
+
+    let parsed_ok = try {
+        let cur = std.json.Cursor.new(tc.arguments_json)
+        if cur.kind()? is .Object {
+            let oc = cur
+            loop {
+                let .Some(f) = oc.next_field()? else { break }
+                let k = f.key_str()?
+                let vc = f.value
+                body.push_str("<parameter=")
+                body.push_str(k)
+                body.push_str(">\n")
+                match vc.kind()? {
+                    .Str => body.push_str(vc.as_str()?)
+                    _ => push_json_py_spaced(mut body, vc)?
+                }
+                body.push_str("\n</parameter>\n")
+            }
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let _ = parsed_ok
+    body.push_str("</function>\n")
+
+    push_seg(mut segs, "<tool_call>\n", true)
+    push_seg(mut segs, body.to_str() ?? "", false)
+    push_seg(mut segs, "</tool_call>", true)
+}
+
+/// Reorders consecutive `tool` message runs to match the preceding `assistant.tool_calls`
+/// order by `tool_call_id`, matching `chat_template.jinja` lines 139-183.
+pub fn compute_reordered_indices(messages: [ChatMessage]) -> Vec<u64> {
+    let n: u64 = messages.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let last_asst_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let role = messages[i].role
+        if role == "assistant" {
+            last_asst_idx = .Some(i)
+            order.push(i)
+            i += 1u64
+            continue
+        }
+        if role != "tool" {
+            order.push(i)
+            i += 1u64
+            continue
+        }
+        let run_start: u64 = i
+        while i < n && messages[i].role == "tool" {
+            i += 1u64
+        }
+        let run_len: u64 = i - run_start
+        if run_len <= 1u64 || last_asst_idx is .None {
+            for k in run_start..i { order.push(k) }
+            continue
+        }
+        let .Some(ai) = last_asst_idx else {
+            for k in run_start..i { order.push(k) }
+            continue
+        }
+        let calls = messages[ai].tool_calls.view_of()
+        if calls.len() == 0u64 {
+            for k in run_start..i { order.push(k) }
+            continue
+        }
+        let pos_of: Vec<u64> = Vec.with_capacity<u64>(run_len)
+        let idxs: Vec<u64> = Vec.with_capacity<u64>(run_len)
+        let all_matched: bool = for k in run_start..i {
+            let tid = messages[k].tool_call_id
+            let found_pos: Option<u64> = if !tid.is_empty() {
+                for ci in 0u64..calls.len() {
+                    if calls[ci].id == tid {
+                        break .Some(ci)
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match found_pos {
+                .Some(cp) => {
+                    pos_of.push(cp)
+                    idxs.push(k)
+                }
+                .None => break false
+            }
+        } else {
+            true
+        }
+        if !all_matched {
+            for k in run_start..i { order.push(k) }
+        } else {
+            for a in 1u64..run_len {
+                let key_p = pos_of[a]
+                let key_i = idxs[a]
+                let b: u64 = a
+                while b > 0u64 && pos_of[b - 1u64] > key_p {
+                    pos_of[b] = pos_of[b - 1u64]
+                    idxs[b] = idxs[b - 1u64]
+                    b -= 1u64
+                }
+                pos_of[b] = key_p
+                idxs[b] = key_i
+            }
+            for a in 0u64..run_len {
+                order.push(idxs[a])
+            }
+        }
+    }
+    order
+}
+
+/// Renders Qwen4 chat segments 1:1 with `models/qwen4-q4ks/pack/tokenizer/chat_template.jinja`.
+priv fn format_qwen4_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
+    let effort = qwen4_effective_effort(opts.enable_thinking, opts.reasoning_effort)
+
+    // System turn 0: Reasoning effort instruction + optional # Tools block
+    push_seg(mut segs, "<|im_start|>system\n", true)
+    push_seg(mut segs, "Reasoning effort is set to $effort.", false)
+    if opts.tools.len() > 0u64 {
+        push_seg(mut segs, "\n\n", true)
+        push_qwen4_tools_block_segs(opts.tools, mut segs)
+    }
+    if opts.response_format_type == "json_object" {
+        push_seg(mut segs, "\n\nRespond with a valid JSON object only, with no markdown fences or extra commentary.", false)
+    } else if opts.response_format_type == "json_schema" && !opts.response_format_schema.is_empty() {
+        push_seg(mut segs, "\n\nRespond with valid JSON conforming strictly to this JSON Schema, with no markdown fences or extra commentary:\n", false)
+        push_seg(mut segs, opts.response_format_schema, false)
+    }
+    push_seg(mut segs, "<|im_end|>\n", true)
+
+    let order = compute_reordered_indices(messages)
+    // When `preserve_thinking == false`, reasoning survives only on and after the last user turn.
+    let last_user_pos: i64 = -1i64
+    if !opts.preserve_thinking {
+        for oi in 0u64..order.len() {
+            if messages[order[oi]].role == "user" {
+                last_user_pos = oi.to_i64()
+            }
+        }
+    }
+
+    for oi in 0u64..order.len() {
+        let m = messages[order[oi]]
+        let role: str = if m.role == "developer" { "system" } else { m.role.clone() }
+        if role == "system" {
+            push_seg(mut segs, "<|im_start|>system\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+        } else if role == "user" {
+            push_seg(mut segs, "<|im_start|>user\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+        } else if role == "tool" {
+            push_seg(mut segs, "<|im_start|>tool\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "\n<|im_end|>\n", true)
+        } else if role == "assistant" {
+            push_seg(mut segs, "<|im_start|>assistant\n<think>", true)
+            let keep_r = opts.preserve_thinking || oi.to_i64() >= last_user_pos
+            let r_trimmed = if keep_r { m.reasoning.trim() } else { "" }
+            if !r_trimmed.is_empty() {
+                push_seg(mut segs, r_trimmed, false)
+            }
+            push_seg(mut segs, "</think>", true)
+            let c_trimmed = m.content.trim()
+            if !c_trimmed.is_empty() {
+                push_seg(mut segs, c_trimmed, false)
+            }
+            for tc in m.tool_calls {
+                push_qwen4_history_tool_call(tc, mut segs)
+            }
+            push_seg(mut segs, "<|im_end|>\n", true)
+        }
+    }
+
+    if opts.add_generation_prompt {
+        if effort == "off" {
+            push_seg(mut segs, "<|im_start|>assistant\n<think></think>", true)
+            if !opts.forced_opening.is_empty() {
+                push_forced_opening_segs(opts.forced_opening, mut segs)
+            }
+        } else {
+            push_seg(mut segs, "<|im_start|>assistant\n<think>", true)
+        }
+    }
+}
+
+/// Renders Qwen3.5 / ChatML chat segments.
+priv fn format_chatml_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut segs: Vec<strata_blood.engine.PromptSegment>,
+) {
+    let think_on = dialect_starts_in_reasoning(opts.format, opts.enable_thinking, opts.reasoning_effort)
+    let has_sys = messages.len() > 0u64 && (messages[0u64].role == "system" || messages[0u64].role == "developer")
+    let start_idx: u64 = 0u64
+    if has_sys || opts.tools.len() > 0u64 || !opts.response_format_type.is_empty() {
+        push_seg(mut segs, "<|im_start|>system\n", true)
+        if has_sys {
+            push_seg(mut segs, messages[0u64].content, false)
+            start_idx = 1u64
+        }
+        if opts.tools.len() > 0u64 {
+            if has_sys { push_seg(mut segs, "\n\n", true) }
+            push_qwen4_tools_block_segs(opts.tools, mut segs)
+        }
+        if opts.response_format_type == "json_object" {
+            push_seg(mut segs, "\n\nRespond with a valid JSON object only.", false)
+        } else if opts.response_format_type == "json_schema" && !opts.response_format_schema.is_empty() {
+            push_seg(mut segs, "\n\nRespond with valid JSON matching this schema:\n", false)
+            push_seg(mut segs, opts.response_format_schema, false)
+        }
+        push_seg(mut segs, "<|im_end|>\n", true)
+    }
+    for i in start_idx..messages.len() {
+        let m = messages[i]
+        let role: str = if m.role == "developer" { "system" } else { m.role.clone() }
+        if role == "tool" {
+            push_seg(mut segs, "<|im_start|>user\n<tool_response>\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "\n</tool_response><|im_end|>\n", true)
+        } else if role == "assistant" {
+            push_seg(mut segs, "<|im_start|>assistant\n", true)
+            let r = m.reasoning.trim()
+            if !r.is_empty() {
+                push_seg(mut segs, "<think>\n", true)
+                push_seg(mut segs, r, false)
+                push_seg(mut segs, "\n</think>\n\n", true)
+            }
+            if !m.content.is_empty() {
+                push_seg(mut segs, m.content, false)
+            }
+            for tc in m.tool_calls {
+                push_seg(mut segs, "\n", true)
+                push_qwen4_history_tool_call(tc, mut segs)
+            }
+            push_seg(mut segs, "<|im_end|>\n", true)
+        } else {
+            push_seg(mut segs, "<|im_start|>$role\n", true)
+            push_seg(mut segs, m.content, false)
+            push_seg(mut segs, "<|im_end|>\n", true)
+        }
+    }
+    if opts.add_generation_prompt {
+        if think_on {
+            push_seg(mut segs, "<|im_start|>assistant\n<think>\n", true)
+        } else {
+            push_seg(mut segs, "<|im_start|>assistant\n<think>\n\n</think>\n\n", true)
+            if !opts.forced_opening.is_empty() {
+                push_forced_opening_segs(opts.forced_opening, mut segs)
+            }
+        }
+    }
+}
+
+priv fn push_forced_opening_segs(opening: str, mut segs: Vec<strata_blood.engine.PromptSegment>) {
+    if opening.starts_with("<tool_call>\n") {
+        push_seg(mut segs, "<tool_call>\n", true)
+        let ob: [u8] = opening
+        if ob.len() > 12u64 {
+            push_seg(mut segs, std.text.from_utf8_lossy(ob[12u64..ob.len()]), false)
+        }
+    } else if opening.starts_with("<tool_call>") {
+        push_seg(mut segs, "<tool_call>", true)
+        let ob: [u8] = opening
+        if ob.len() > 11u64 {
+            push_seg(mut segs, std.text.from_utf8_lossy(ob[11u64..ob.len()]), false)
+        }
+    } else {
+        push_seg(mut segs, opening, true)
+    }
+}
+
+/// Formats `messages` into per-segment `PromptSegment` slices (with exact `allow_special`
+/// anti-injection boundaries) and writes the flat UTF-8 rendering into `out_flat`.
+pub fn format_chat_segments(
+    messages: [ChatMessage],
+    opts: TemplateOptions,
+    mut out_flat: std.bytes.Bytes,
+) -> Vec<strata_blood.engine.PromptSegment> {
+    let segs: Vec<strata_blood.engine.PromptSegment> = Vec.with_capacity<strata_blood.engine.PromptSegment>(messages.len() * 4u64 + 8u64)
+    match opts.format {
+        .Qwen4 => format_qwen4_segments(messages, opts, mut segs)
+        .Qwen35 | .ChatMl => format_chatml_segments(messages, opts, mut segs)
+    }
+    for s in segs {
+        out_flat.push_str(s.text)
+    }
+    segs
+}

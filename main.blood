@@ -1,0 +1,271 @@
+namespace strata_blood
+
+priv struct CliOpts {
+    config_path: str = ""
+    capi_dll: str = ""
+    tokenizer_dir: str = ""
+    model_name: str = ""
+    web_dir: str = ""
+    host: str = ""
+    port: u16 = 0u16
+    api_key: str = ""
+    allowed_hosts: Vec<str> = []
+    lib_dirs: Vec<str> = []
+    lazy_load: Option<bool> = .None
+    strict_model: bool = false
+    sim_mode: bool = false
+    bench_loopback: bool = false
+    doctor_capi: bool = false
+    show_help: bool = false
+}
+
+priv fn parse_cli(args: [str]) -> CliOpts {
+    let opts = CliOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+            i += 1u64
+        } else if a == "--sim" {
+            opts.sim_mode = true
+            i += 1u64
+        } else if a == "--bench-loopback" {
+            opts.bench_loopback = true
+            i += 1u64
+        } else if a == "--doctor-capi" {
+            opts.doctor_capi = true
+            i += 1u64
+        } else if a == "--lazy-load" {
+            opts.lazy_load = .Some(true)
+            i += 1u64
+        } else if a == "--strict-model" {
+            opts.strict_model = true
+            i += 1u64
+        } else if a == "--config" && i + 1u64 < args.len() {
+            opts.config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--capi-dll" && i + 1u64 < args.len() {
+            opts.capi_dll = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--tokenizer" && i + 1u64 < args.len() {
+            opts.tokenizer_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--model" && i + 1u64 < args.len() {
+            opts.model_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--web-dir" && i + 1u64 < args.len() {
+            opts.web_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            opts.host = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p = std.num.parse_u64(args[i + 1u64]) ?? 8084u64
+            opts.port = if p <= 65535u64 { p.to_u16() } else { 8084u16 }
+            i += 2u64
+        } else if a == "--api-key" && i + 1u64 < args.len() {
+            opts.api_key = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--lib-dir" && i + 1u64 < args.len() {
+            opts.lib_dirs.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--allowed-host" && i + 1u64 < args.len() {
+            opts.allowed_hosts.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    opts
+}
+
+priv fn usage_text() -> str {
+    "strata-blood v0.1.0 (Native Blood Server for Strata-Relic)\nUsage: strata-blood [OPTIONS]\n  --config FILE       Strata JSON run config (args, env, tokenizer, lib_dirs, model_name)\n  --capi-dll PATH     Path to strata_capi.dll\n  --tokenizer DIR     Override pack/tokenizer directory\n  --model NAME        Override reported model id\n  --web-dir DIR       Path to Strata serve/web directory for the WebUI\n  --host ADDR         Bind host (127.0.0.1 or 0.0.0.0; default from config or 127.0.0.1)\n  --port PORT         HTTP listen port (default from config or 8084)\n  --api-key KEY       Optional Bearer / x-api-key authentication token\n  --lib-dir DIR       Add DLL search directory (e.g. CUDA bin/x64); repeatable\n  --lazy-load         Start without loading model weights; load on first request or POST /load\n  --strict-model      Return 404 when request 'model' does not match loaded model or aliases\n  --sim               Run in-memory Engine.Sim (no GPU, CPU-only testing)\n  --doctor-capi       Print strata_capi.dll diagnostics JSON and exit\n  --bench-loopback    Run ABBA loopback SSE host-overhead benchmark and exit\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            strata_blood.ffi.StrataDlSys,
+            strata_blood.ffi.StrataCapiIndirect,
+            strata_blood.engine.BgGrammarSys,
+            strata_blood.server.HwTelemetry.Live,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let args = std.os.args()
+            let opts = parse_cli(args)
+            if opts.show_help || args.len() == 0u64 {
+                return try {
+                    std.sys.Stdio.write_out(usage_text())?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8
+                }
+            }
+            if opts.bench_loopback {
+                return try {
+                    strata_blood.bench.run_loopback_sse_abba(10u64, 256u64)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("bench io error at $path: $kind")
+                        1u8
+                    }
+                }
+            }
+
+            // Load base config from --config if given, then apply CLI overrides
+            let cfg = if !opts.config_path.is_empty() {
+                strata_blood.ffi.load_strata_run_config(opts.config_path) catch {
+                    strata_blood.ffi.CapiLoadError { message } => {
+                        std.sys.Stdio.eprintln("config error: $message")
+                        return 1u8
+                    }
+                }
+            } else {
+                strata_blood.ffi.StrataRunConfig {}
+            }
+            if !opts.capi_dll.is_empty() { cfg.capi_dll = opts.capi_dll.clone() }
+            if !opts.tokenizer_dir.is_empty() { cfg.tokenizer_dir = opts.tokenizer_dir.clone() }
+            if !opts.model_name.is_empty() { cfg.model_name = opts.model_name.clone() }
+            if !opts.web_dir.is_empty() { cfg.web_dir = opts.web_dir.clone() }
+            if !opts.host.is_empty() { cfg.host = opts.host.clone() }
+            if opts.port > 0u16 { cfg.port = opts.port }
+            if !opts.api_key.is_empty() { cfg.api_key = opts.api_key.clone() }
+            if opts.lazy_load is .Some(ll) { cfg.lazy_load = ll }
+            if opts.strict_model { cfg.strict_model = true }
+            for ld in opts.lib_dirs { cfg.lib_dirs.push(ld.clone()) }
+            for ah in opts.allowed_hosts { cfg.allowed_hosts.push(ah.clone()) }
+            if std.sys.Env.var("STRATA_ALLOWED_HOSTS") is .Some(env_ah) {
+                for part in env_ah.split(",") {
+                    let t = part.trim()
+                    if !t.is_empty() { cfg.allowed_hosts.push(t) }
+                }
+            }
+
+            if opts.doctor_capi {
+                let dll = if cfg.capi_dll.is_empty() { "..\\strata-relic-capi\\build\\bin\\strata_capi.dll" } else { cfg.capi_dll.clone() }
+                return try {
+                    let doc = strata_blood.ffi.query_doctor_json(dll, cfg.lib_dirs, cfg.tokenizer_dir)?
+                    std.sys.Stdio.write_out("$doc\n")?
+                    0u8
+                } catch {
+                    strata_blood.ffi.CapiLoadError { message } => {
+                        std.sys.Stdio.eprintln("doctor-capi error: $message")
+                        1u8
+                    }
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("io error at $path: $kind")
+                        1u8
+                    }
+                }
+            }
+
+            let bind_all = cfg.host == "0.0.0.0" || cfg.host == "*"
+            let bind_addr: u32 = if bind_all { http.ANY_ADDR } else { http.LOOPBACK }
+            let bind_label = if bind_all { "0.0.0.0" } else { "127.0.0.1" }
+            let srv_cfg = http.ServerConfig {
+                addr: bind_addr,
+                port: cfg.port,
+                tick_ms: .Some(1000u64),
+                drain_ms: 5000u64,
+            }
+
+            if opts.sim_mode {
+                let model_label = cfg.model_name.clone()
+                return try {
+                    let rt = strata_blood.server.ServerRuntime.new(move cfg)?
+                    defer strata_blood.server.ServerRuntime.release(move rt)
+                    provide {
+                        http.SseHub.Memory(http.SseHubConfig {}),
+                        strata_blood.engine.Engine.Sim(model_label),
+                        strata_blood.server.StrataExchangeShared(rt.share()),
+                        strata_blood.server.StrataTicker(rt.share()),
+                    } {
+                        let sigs = std.sys.Signals.open([.Int, .Term])?
+                        defer { let _ = try sigs.close() }
+                        let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
+                        defer http.ServerHandle.release(move handle)
+                        rt.attach_wake(handle.share())
+                        let rss_kib = strata_blood.ffi.query_process_rss_bytes() / 1024u64
+                        std.sys.Stdio.eprintln("strata-blood (sim) listening on http://$bind_label:${srv.port()} (rss=${rss_kib} KiB)")
+                        srv.run_on_signals(sigs)?
+                    }
+                    0u8
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("server io error at $path: $kind")
+                        1u8
+                    }
+                    rc => {
+                        std.sys.Stdio.eprintln("route conflict: $rc")
+                        2u8
+                    }
+                }
+            }
+
+            if cfg.capi_dll.is_empty() {
+                std.sys.Stdio.eprintln("error: --capi-dll (or config.capi_dll) is required (or pass --sim / --doctor-capi / --bench-loopback)")
+                return 2u8
+            }
+
+            try {
+                let rt_cfg = strata_blood.ffi.StrataRunConfig {
+                    config_path: cfg.config_path.clone(),
+                    capi_dll: cfg.capi_dll.clone(),
+                    model_name: cfg.model_name.clone(),
+                    arch: cfg.arch.clone(),
+                    tokenizer_dir: cfg.tokenizer_dir.clone(),
+                    web_dir: cfg.web_dir.clone(),
+                    host: cfg.host.clone(),
+                    port: cfg.port,
+                    api_key: cfg.api_key.clone(),
+                    log_path: cfg.log_path.clone(),
+                    expert_profile_save: cfg.expert_profile_save.clone(),
+                    expert_profile_save_every: cfg.expert_profile_save_every,
+                    api_monitor: cfg.api_monitor,
+                    lazy_load: cfg.lazy_load,
+                    fit_max_tokens: cfg.fit_max_tokens,
+                    strict_model: cfg.strict_model,
+                    aliases: cfg.aliases.clone(),
+                    allowed_hosts: cfg.allowed_hosts.clone(),
+                    reasoning_budget_tokens: cfg.reasoning_budget_tokens,
+                }
+                let rt = strata_blood.server.ServerRuntime.new(move rt_cfg)?
+                defer strata_blood.server.ServerRuntime.release(move rt)
+                provide {
+                    http.SseHub.Memory(http.SseHubConfig {}),
+                    strata_blood.ffi.LiveEngine(cfg),
+                    strata_blood.server.StrataExchangeShared(rt.share()),
+                    strata_blood.server.StrataTicker(rt.share()),
+                } {
+                    let info = strata_blood.engine.Engine.info()
+                    let sigs = std.sys.Signals.open([.Int, .Term])?
+                    defer { let _ = try sigs.close() }
+                    let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
+                    defer http.ServerHandle.release(move handle)
+                    rt.attach_wake(handle.share())
+                    std.sys.Stdio.eprintln("strata-blood listening on http://$bind_label:${srv.port()} model=${info.model_id} drafter=${info.drafter_kind} ctx=${info.context_length} loaded=${info.loaded} vram=${info.vram_used_mib}/${info.vram_total_mib} MiB rss=${info.ram_used_mib} MiB")
+                    srv.run_on_signals(sigs)?
+                }
+                0u8
+            } catch {
+                strata_blood.ffi.CapiLoadError { message } => {
+                    std.sys.Stdio.eprintln("capi load error: $message")
+                    1u8
+                }
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("server io error at $path: $kind")
+                    1u8
+                }
+                rc => {
+                    std.sys.Stdio.eprintln("route conflict: $rc")
+                    2u8
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,74 @@
+Package {
+    name: "strata_blood"
+    version: "0.1.0"
+    toolchain: "0.0.27"
+    entry: "strata_blood.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood }
+        Dep {
+            name: "grammar"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: [
+                "bg_abi_version",
+                "bg_accept_and_fill_batch",
+                "bg_accept_and_fill_batch_flags",
+                "bg_accept_and_fill_batch_indexed",
+                "bg_batch_fill_bitmask",
+                "bg_compile_ebnf",
+                "bg_compile_ebnf_ex",
+                "bg_compile_json_schema",
+                "bg_compile_json_schema_ex",
+                "bg_compile_regex",
+                "bg_compile_structural_tag",
+                "bg_grammar_free",
+                "bg_grammar_has_forks",
+                "bg_grammar_inst_count",
+                "bg_matcher_accept_bytes",
+                "bg_matcher_accept_token",
+                "bg_matcher_clone_reset",
+                "bg_matcher_fill_bitmask",
+                "bg_matcher_find_jump_forward",
+                "bg_matcher_free",
+                "bg_matcher_is_complete",
+                "bg_matcher_is_terminated",
+                "bg_matcher_new",
+                "bg_matcher_new_ex",
+                "bg_matcher_probe_token",
+                "bg_matcher_reset",
+                "bg_matcher_rollback",
+                "bg_matcher_set_trigger",
+                "bg_matcher_set_trigger_tokens",
+                "bg_matcher_speculative_step",
+                "bg_matcher_step",
+                "bg_matcher_verify_draft",
+                "bg_shadow_compare_step",
+                "bg_vocab_free",
+                "bg_vocab_last_error",
+                "bg_vocab_logits_size",
+                "bg_vocab_mask_words",
+                "bg_vocab_new",
+                "bg_vocab_new_ex",
+                "bg_vocab_size",
+            ]
+        }
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "strata_dl_*",
+            "bg_*",
+            "@indirect",
+        ]
+        common: Link {
+            c_sources: ["c_src/strata_dl.c"]
+            include_dirs: ["c_src"]
+            c_flags: ["-O3"]
+        }
+    }
+}

@@ -1,0 +1,621 @@
+namespace strata_blood.engine
+
+/// Private-Use Area 4-byte UTF-8 control-token sentinel marks.
+/// Emitted by `LiveEngine` when dedicated special tokens (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`)
+/// are generated, so literal ASCII tags inside prose or code edits are never mistaken for control markers.
+pub const CTRL_MARK_THINK_OPEN: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x81u8]   // U+F0E01 -> <think>
+pub const CTRL_MARK_THINK_CLOSE: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x82u8]  // U+F0E02 -> </think>
+pub const CTRL_MARK_CALL_CLOSE: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x87u8]   // U+F0E07 -> </tool_call>
+pub const CTRL_MARK_CALL_OPEN: [u8; 4] = [0xF3u8, 0xB0u8, 0xB8u8, 0x88u8]    // U+F0E08 -> <tool_call>
+
+pub struct PromptSegment {
+    pub text: str
+    pub allow_special: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum EngineErrorKind {
+    NotLoaded
+    InvalidRequest
+    Busy
+    Cancelled
+    GrammarFailed
+    Internal
+}
+
+pub struct EngineError {
+    pub kind: EngineErrorKind
+    pub message: str
+}
+
+@derive(Copy)
+pub struct LogitBiasEntry {
+    pub token_id: i32
+    pub bias: f32
+}
+
+pub struct ModelInfo {
+    pub model_id: str
+    pub arch: str
+    pub family: str = "qwen4"
+    pub chat_format: str = "qwen4"
+    pub backend_name: str = "strata-capi"
+    pub engine_version: str = "0.1.89-relic"
+    pub drafter_kind: str = "dflash2"
+    pub kv_format: str = "int8"
+    pub n_vocab: u64 = 248_320u64
+    pub context_length: u64 = 524_288u64
+    pub kv_resident: u64 = 32_768u64
+    pub loaded: bool = true
+    pub auto_load: bool = true
+    pub supports_logit_bias: bool = true
+    pub supports_logprobs: bool = true
+    pub supports_hold: bool = true
+    pub supports_token_mask: bool = true
+    pub vram_elastic: bool = true
+    pub uses_control_marks: bool = true
+    pub expert_slots: u64 = 0u64
+    pub experts_total: u64 = 0u64
+    pub expert_cache_mib: u64 = 0u64
+    pub vram_free_mib: u64 = 0u64
+    pub vram_used_mib: u64 = 0u64
+    pub vram_total_mib: u64 = 0u64
+    pub ram_used_mib: u64 = 0u64
+    pub arena_mib: u64 = 0u64
+    pub conversation_cache_mib: u64 = 0u64
+    pub conversation_cache_slots: u32 = 0u32
+    pub spec: u32 = 8u32
+    pub lookup: u32 = 64u32
+    pub pool_workers: u32 = 0u32
+    pub batch_slots: u32 = 1u32
+    pub gen: u64 = 1u64
+    pub model_path: str = ""
+    pub chat_template: str = ""
+}
+
+@derive(Copy)
+pub struct SamplingParams {
+    pub temperature: f32 = 1.0f32
+    pub top_p: f32 = 0.95f32
+    pub top_k: i32 = 20i32
+    pub min_p: f32 = 0.0f32
+    pub repeat_penalty: f32 = 1.0f32
+    pub presence_penalty: f32 = 0.0f32
+    pub frequency_penalty: f32 = 0.0f32
+    pub penalty_last_n: i32 = 0i32
+    pub seed: u64 = 0u64
+    pub max_tokens: u32 = 0u32
+}
+
+pub enum GrammarSpec {
+    None
+    JsonObject
+    JsonSchema { schema_json: str }
+    Regex { pattern: str }
+    Ebnf { grammar: str }
+}
+
+pub struct GenRequest {
+    pub prompt: str
+    pub prompt_segments: Vec<PromptSegment> = []
+    pub sampling: SamplingParams
+    pub grammar: GrammarSpec
+    pub stop: Vec<str>
+    pub enable_thinking: bool = true
+    pub forced_after_think: str = ""
+    pub top_logprobs: i32 = -1i32
+    pub hold_tokens: i64 = 0i64
+    pub logit_biases: Vec<LogitBiasEntry> = []
+    pub allowed_tokens: Vec<i32> = []
+    pub draft_override: str = ""
+    pub keep_ckpt: bool = true
+}
+
+pub enum StepEvent {
+    Token {
+        token_id: i32
+        text: str
+        token_count: u32 = 1u32
+        draft_len: u32 = 1u32
+        drafts_offered: u64 = 0u64
+        drafts_accepted: u64 = 0u64
+        logprobs_json: str = ""
+    }
+    Done {
+        finish_reason: str
+        prompt_tokens: u32
+        completion_tokens: u32
+        prompt_ms: f64
+        decode_ms: f64
+        reused_tokens: u32 = 0u32
+        expert_hits: i64 = 0i64
+        expert_lookups: i64 = 0i64
+        expert_offloaded: i64 = 0i64
+        expert_file_reads: i64 = 0i64
+        drafts_offered: u64 = 0u64
+        drafts_accepted: u64 = 0u64
+        draft_windows: u64 = 0u64
+    }
+    Failed { message: str }
+    Pending
+}
+
+pub struct VramAdjustReport {
+    pub ok: bool
+    pub reserve_mib: i64
+    pub expert_slots: i64
+    pub expert_slots_full: i64
+    pub expert_cache_mib: i64
+    pub expert_cache_full_mib: i64
+    pub vram_free_mib: i64
+    pub prompt_chunk: i64
+    pub error_msg: str = ""
+}
+
+pub struct SlotIoReport {
+    pub ok: bool
+    pub tokens: i64
+    pub bytes: i64
+    pub elapsed_ms: f64
+    pub error_msg: str = ""
+}
+
+/// Core inference engine service contract.
+/// Swappable between `Engine.Sim` (deterministic in-memory tests/loopback) and `Engine.Live`
+/// (zero-IPC dynamic `strata_capi.dll` bridge).
+pub service Engine {
+    fn info() -> ModelInfo
+    fn start(req: GenRequest) -> u64 fails { EngineError }
+    fn next_step(handle: u64) -> StepEvent
+    fn cancel(handle: u64)
+    fn release(handle: u64)
+    fn busy() -> bool
+    fn load() -> str fails { EngineError }
+    fn unload() -> str fails { EngineError }
+    fn vram(reserve_mib: i64, device_index: i32) -> VramAdjustReport fails { EngineError }
+    fn save_slot(path: str) -> SlotIoReport fails { EngineError }
+    fn restore_slot(path: str) -> SlotIoReport fails { EngineError }
+    fn encode_text(text: str, parse_special: bool) -> Vec<i32> fails { EngineError }
+    fn encode_segments(segs: [PromptSegment]) -> Vec<i32> fails { EngineError }
+    fn decode_tokens(ids: [i32]) -> str fails { EngineError }
+}
+
+/// In-process C-ABI bridge into linked first-party `pkg/grammar` (`@export("bg_*")` symbols).
+pub extern service BgGrammarSys {
+    fn abi_version() -> u32 = "bg_abi_version"
+    fn vocab_new(offsets: [u32], data: [u8], stop_ids: [u32], dialect: u32) -> u64 = "bg_vocab_new"
+    fn vocab_new_ex(
+        offsets: [u32],
+        data: [u8],
+        stop_ids: [u32],
+        special_ids: [u32],
+        logits_vocab_size: u32,
+        flags: u32,
+        dialect: u32,
+    ) -> u64 = "bg_vocab_new_ex"
+    fn vocab_free(vocab_h: u64) = "bg_vocab_free"
+    fn vocab_mask_words(vocab_h: u64) -> u32 = "bg_vocab_mask_words"
+    fn compile_json_schema(vocab_h: u64, schema_json: [u8], flags: u32) -> u64 = "bg_compile_json_schema"
+    fn compile_regex(vocab_h: u64, pattern_utf8: [u8], flags: u32, mut out_err: [i32]) -> u64 = "bg_compile_regex"
+    fn compile_ebnf(vocab_h: u64, ebnf_utf8: [u8], root_rule_utf8: [u8]) -> u64 = "bg_compile_ebnf"
+    fn grammar_free(grammar_h: u64) = "bg_grammar_free"
+    fn matcher_new(grammar_h: u64) -> u64 = "bg_matcher_new"
+    fn matcher_free(matcher_h: u64) = "bg_matcher_free"
+    fn matcher_fill_bitmask(matcher_h: u64, mut out_bitmask: [u32]) -> i32 = "bg_matcher_fill_bitmask"
+    fn matcher_accept_token(matcher_h: u64, token_id: i32) -> i32 = "bg_matcher_accept_token"
+    fn matcher_rollback(matcher_h: u64, num_tokens: u32) -> i32 = "bg_matcher_rollback"
+    fn matcher_verify_draft(matcher_h: u64, draft_tokens: [i32], mut out_bitmask: [u32], mut out_accepted_count: [i32]) -> i32 = "bg_matcher_verify_draft"
+}
+
+@derive(Copy)
+pub struct GrammarSession {
+    pub vocab_h: u64
+    pub grammar_h: u64
+    pub matcher_h: u64
+    pub mask_words: u32
+}
+
+pub fn build_grammar_vocab(tokens: [str], stop_ids: [u32]) -> u64 needs { BgGrammarSys } {
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(tokens.len() + 1u64)
+    let data = std.bytes.Bytes.with_capacity(tokens.len() * 6u64)
+    offsets.push(0u32)
+    for t in tokens {
+        data.push_str(t)
+        offsets.push(data.len().to_u32())
+    }
+    BgGrammarSys.vocab_new(offsets, data, stop_ids, 0u32)
+}
+
+pub fn free_grammar_vocab(vocab_h: u64) needs { BgGrammarSys } {
+    if vocab_h != 0u64 { BgGrammarSys.vocab_free(vocab_h) }
+}
+
+priv const BG_FLAG_ANY_WHITESPACE: u32 = 1u32
+priv const BG_FLAG_ANY_ORDER: u32 = 8u32
+
+pub fn GrammarSession.compile(vocab_h: u64, spec: GrammarSpec) -> Option<GrammarSession> needs { BgGrammarSys } {
+    if vocab_h == 0u64 { return .None }
+    let err_buf: [i32; 1] = [0i32; 1]
+    let gh: u64 = match spec {
+        .None => return .None
+        .JsonObject => BgGrammarSys.compile_json_schema(vocab_h, b"{\"type\":\"object\"}", BG_FLAG_ANY_WHITESPACE)
+        .JsonSchema { schema_json } => {
+            let h = BgGrammarSys.compile_json_schema(vocab_h, schema_json, BG_FLAG_ANY_WHITESPACE | BG_FLAG_ANY_ORDER)
+            if h != 0u64 {
+                h
+            } else {
+                BgGrammarSys.compile_json_schema(vocab_h, schema_json, BG_FLAG_ANY_WHITESPACE)
+            }
+        }
+        .Regex { pattern } => BgGrammarSys.compile_regex(vocab_h, pattern, 0u32, mut err_buf)
+        .Ebnf { grammar: g_src } => BgGrammarSys.compile_ebnf(vocab_h, g_src, b"root")
+    }
+    if gh == 0u64 { return .None }
+    let mh: u64 = BgGrammarSys.matcher_new(gh)
+    if mh == 0u64 {
+        BgGrammarSys.grammar_free(gh)
+        return .None
+    }
+    let words: u32 = BgGrammarSys.vocab_mask_words(vocab_h)
+    .Some(GrammarSession { vocab_h, grammar_h: gh, matcher_h: mh, mask_words: words })
+}
+
+pub fn GrammarSession.fill_bitmask(s: GrammarSession, mut out_words: [u32]) -> bool needs { BgGrammarSys } {
+    BgGrammarSys.matcher_fill_bitmask(s.matcher_h, mut out_words) == 0i32
+}
+
+pub fn GrammarSession.accept_token(s: GrammarSession, token_id: i32) -> bool needs { BgGrammarSys } {
+    BgGrammarSys.matcher_accept_token(s.matcher_h, token_id) == 1i32
+}
+
+pub fn GrammarSession.rollback(s: GrammarSession, count: u32) needs { BgGrammarSys } {
+    if count > 0u32 {
+        let _ = BgGrammarSys.matcher_rollback(s.matcher_h, count)
+    }
+}
+
+pub fn GrammarSession.close(s: GrammarSession) needs { BgGrammarSys } {
+    if s.matcher_h != 0u64 { BgGrammarSys.matcher_free(s.matcher_h) }
+    if s.grammar_h != 0u64 { BgGrammarSys.grammar_free(s.grammar_h) }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic In-Memory `Engine.Sim` Layer (CPU-only tests & loopback)
+// ---------------------------------------------------------------------------
+
+priv struct SimFlight {
+    id: u64
+    tokens: Vec<str>
+    cursor: u64
+    max_tokens: u32
+    prompt_tokens: u32
+    top_logprobs: i32
+    cancelled: bool
+    started_ns: u64
+}
+
+priv struct SimState {
+    next_id: u64
+    model_id: str
+    arch: str
+    family: str
+    chat_format: str
+    loaded: bool
+    gen: u64
+    vram_reserve_mib: i64
+    flights: Vec<SimFlight>
+}
+
+priv fn sim_tokens_for_req(req: GenRequest) -> Vec<str> {
+    match req.grammar {
+        .JsonObject | .JsonSchema { .. } => {
+            if req.enable_thinking {
+                ["Checking schema.</think>", "{\"status\":", "\"ok\",", "\"engine\":", "\"strata-blood\"}"]
+            } else {
+                ["{\"status\":", "\"ok\",", "\"engine\":", "\"strata-blood\"}"]
+            }
+        }
+        _ => {
+            if req.prompt.contains("sim_stop_test") {
+                ["</think>Hello ", "world ST", "OP ignored tail"]
+            } else if req.prompt.contains("use_xml_tool") {
+                [
+                    "Checking file.</think>",
+                    "<tool_call>\n<function=read>\n<parameter=path>\nstatus.txt\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.prompt.contains("use_parallel_tools") {
+                [
+                    "Reading both.</think>",
+                    "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>\n",
+                    "<tool_call>\n<function=read>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.prompt.contains("use_literal_xml_tool") {
+                [
+                    "</think>",
+                    "<tool_call>\n<function=edit>\n<parameter=path>\ndoc.xml\n</parameter>\n<parameter=content>\n<parameter=x>keep</parameter>\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.prompt.contains("use_bad_tool") {
+                [
+                    "</think>",
+                    "<tool_call>\n<function=broken>\n<parameter=x>unterminated",
+                    "</tool_call>",
+                ]
+            } else if req.prompt.contains("use_tool") {
+                [
+                    "Thinking", " about", " tool.</think>",
+                    "<tool_call>\n<function=get_weather>\n<parameter=city>\nSeattle\n</parameter>\n</function>\n</tool_call>",
+                ]
+            } else if req.enable_thinking {
+                ["Let", " me", " check.</think>", "Hello", " from", " Strata-Blood", "!"]
+            } else {
+                ["Hello", " from", " Strata-Blood", "!"]
+            }
+        }
+    }
+}
+
+priv fn sim_encode_bytes(text: str) -> Vec<i32> {
+    let b: [u8] = text
+    let out: Vec<i32> = Vec.with_capacity<i32>(b.len())
+    for i in 0u64..b.len() {
+        out.push(b[i].to_i32())
+    }
+    out
+}
+
+priv fn sim_decode_bytes(ids: [i32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ids.len())
+    for id in ids {
+        if id >= 0i32 && id <= 255i32 {
+            out.push_byte(id.to_u8())
+        }
+    }
+    out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn sim_state_mutex(model_id: str) -> std.sync.Mutex<SimState> {
+    std.sync.Mutex.new(SimState {
+        next_id: 1u64,
+        model_id: model_id.clone(),
+        arch: "qwen4exp_q4_lite",
+        family: "qwen4",
+        chat_format: "qwen4",
+        loaded: true,
+        gen: 1u64,
+        vram_reserve_mib: 1024i64,
+        flights: [],
+    })
+}
+
+pub layer Engine.Sim(model_id: str): Engine {
+    let state: std.sync.Mutex<SimState> = sim_state_mutex(model_id)
+
+    fn info() -> ModelInfo {
+        state.with { s =>
+            ModelInfo {
+                model_id: s.model_id.clone(),
+                arch: s.arch.clone(),
+                family: s.family.clone(),
+                chat_format: s.chat_format.clone(),
+                backend_name: "strata-blood-sim",
+                engine_version: "0.1.89-relic-sim",
+                drafter_kind: "dflash2",
+                kv_format: "int8",
+                n_vocab: 248_320u64,
+                context_length: 524_288u64,
+                kv_resident: 32_768u64,
+                loaded: s.loaded,
+                auto_load: true,
+                supports_logit_bias: true,
+                supports_logprobs: true,
+                supports_hold: true,
+                supports_token_mask: true,
+                vram_elastic: true,
+                uses_control_marks: false,
+                expert_slots: 1850u64,
+                experts_total: 10_240u64,
+                expert_cache_mib: 4096u64,
+                vram_free_mib: 1024u64,
+                vram_used_mib: 15_352u64,
+                vram_total_mib: 16_376u64,
+                ram_used_mib: 8u64,
+                arena_mib: 18_432u64,
+                spec: 8u32,
+                lookup: 64u32,
+                batch_slots: 1u32,
+                gen: s.gen,
+            }
+        }
+    }
+
+    fn start(req: GenRequest) -> u64 fails { EngineError } {
+        let max_t: u32 = if req.sampling.max_tokens == 0u32 { 2048u32 } else { req.sampling.max_tokens }
+        let approx_prompt: u32 = ((req.prompt.len() + 3u64) / 4u64).to_u32()
+        let toks = sim_tokens_for_req(req)
+        let now = std.perf.now_ns()
+        state.with { mut s =>
+            if !s.loaded {
+                s.loaded = true
+                s.gen += 1u64
+            }
+            let id = s.next_id
+            s.next_id += 1u64
+            s.flights.push(SimFlight {
+                id,
+                tokens: toks,
+                cursor: 0u64,
+                max_tokens: max_t,
+                prompt_tokens: if approx_prompt == 0u32 { 1u32 } else { approx_prompt },
+                top_logprobs: req.top_logprobs,
+                cancelled: false,
+                started_ns: now,
+            })
+            id
+        }
+    }
+
+    fn next_step(handle: u64) -> StepEvent {
+        state.with { mut s =>
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    if s.flights[i].cancelled {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "stop",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: s.flights[i].cursor.to_u32(),
+                            prompt_ms: 0.2,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    let cur = s.flights[i].cursor
+                    if cur >= s.flights[i].max_tokens.to_u64() {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "length",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: cur.to_u32(),
+                            prompt_ms: 0.2,
+                            decode_ms: dt_ms,
+                        }
+                    }
+                    if cur >= s.flights[i].tokens.len() {
+                        let dt_ms: f64 = (std.perf.now_ns() - s.flights[i].started_ns).to_f64() / 1_000_000.0
+                        return .Done {
+                            finish_reason: "stop",
+                            prompt_tokens: s.flights[i].prompt_tokens,
+                            completion_tokens: cur.to_u32(),
+                            prompt_ms: 0.2,
+                            decode_ms: dt_ms,
+                            drafts_offered: cur,
+                            drafts_accepted: cur,
+                            draft_windows: cur,
+                        }
+                    }
+                    let tok_text = s.flights[i].tokens[cur].clone()
+                    let lp_json: str = if s.flights[i].top_logprobs >= 0i32 {
+                        let lb = std.bytes.Bytes.with_capacity(96u64)
+                        lb.push_str("{\"token\":")
+                        std.json.push_str(mut lb, tok_text)
+                        lb.push_str(",\"logprob\":-0.125,\"bytes\":null,\"top_logprobs\":[]}")
+                        lb.to_str() ?? ""
+                    } else {
+                        ""
+                    }
+                    s.flights[i].cursor = cur + 1u64
+                    return .Token {
+                        token_id: (1000u64 + cur).to_i32(),
+                        text: tok_text,
+                        token_count: 1u32,
+                        draft_len: 1u32,
+                        drafts_offered: cur + 1u64,
+                        drafts_accepted: cur + 1u64,
+                        logprobs_json: lp_json,
+                    }
+                }
+            }
+            .Failed { message: "unknown flight handle" }
+        }
+    }
+
+    fn cancel(handle: u64) {
+        state.with { mut s =>
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    s.flights[i].cancelled = true
+                    break
+                }
+            }
+        }
+    }
+
+    fn release(handle: u64) {
+        state.with { mut s =>
+            let idx_opt: Option<u64> = .None
+            for i in 0u64..s.flights.len() {
+                if s.flights[i].id == handle {
+                    idx_opt = .Some(i)
+                    break
+                }
+            }
+            if idx_opt is .Some(idx) {
+                let last = s.flights.len() - 1u64
+                if idx != last {
+                    let tail = s.flights.pop() catch { std.NotFound {} => return }
+                    let _ = std.mem.replace(mut s.flights[idx], move tail)
+                } else {
+                    s.flights.truncate(last)
+                }
+            }
+        }
+    }
+
+    fn busy() -> bool {
+        state.with { s => s.flights.len() > 0u64 }
+    }
+
+    fn load() -> str fails { EngineError } {
+        state.with { mut s =>
+            if !s.loaded {
+                s.loaded = true
+                s.gen += 1u64
+            }
+            "loaded"
+        }
+    }
+
+    fn unload() -> str fails { EngineError } {
+        state.with { mut s =>
+            if s.flights.len() > 0u64 { return "busy" }
+            if !s.loaded { return "not loaded" }
+            s.loaded = false
+            "unloaded"
+        }
+    }
+
+    fn vram(reserve_mib: i64, device_index: i32) -> VramAdjustReport fails { EngineError } {
+        let _ = device_index
+        let eff = if reserve_mib < 0i64 { 1024i64 } else { reserve_mib }
+        state.with { mut s => s.vram_reserve_mib = eff }
+        VramAdjustReport {
+            ok: true,
+            reserve_mib: eff,
+            expert_slots: 1850i64,
+            expert_slots_full: 1850i64,
+            expert_cache_mib: 4096i64,
+            expert_cache_full_mib: 4096i64,
+            vram_free_mib: eff,
+            prompt_chunk: 4096i64,
+        }
+    }
+
+    fn save_slot(path: str) -> SlotIoReport fails { EngineError } {
+        let _ = path
+        SlotIoReport { ok: true, tokens: 128i64, bytes: 65536i64, elapsed_ms: 1.5 }
+    }
+
+    fn restore_slot(path: str) -> SlotIoReport fails { EngineError } {
+        let _ = path
+        SlotIoReport { ok: true, tokens: 128i64, bytes: 65536i64, elapsed_ms: 1.2 }
+    }
+
+    fn encode_text(text: str, parse_special: bool) -> Vec<i32> fails { EngineError } {
+        let _ = parse_special
+        sim_encode_bytes(text)
+    }
+
+    fn encode_segments(segs: [PromptSegment]) -> Vec<i32> fails { EngineError } {
+        let out: Vec<i32> = []
+        for seg in segs {
+            let b: [u8] = seg.text
+            for i in 0u64..b.len() {
+                out.push(b[i].to_i32())
+            }
+        }
+        out
+    }
+
+    fn decode_tokens(ids: [i32]) -> str fails { EngineError } {
+        sim_decode_bytes(ids)
+    }
+}
