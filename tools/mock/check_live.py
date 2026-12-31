@@ -62,6 +62,7 @@ def main() -> int:
         heat_blob = b"STRP" + struct.pack("<5I", 1, 2, 4, 8, 2) + struct.pack("<HH", 1, 3) + struct.pack("<HH", 0, 1)
         heat_path.write_bytes(heat_blob)
 
+        log_path = Path(td) / "mock-strata-blood.log"
         cfg_path = Path(td) / "mock-config.json"
         cfg_path.write_text(json.dumps({
             "model_name": "Qwen4-35B-A3B-Mock",
@@ -70,6 +71,7 @@ def main() -> int:
             "web_dir": args.web_dir,
             "host": "127.0.0.1",
             "port": args.port,
+            "log": str(log_path),
             "allowed_hosts": [".example.ts.net"],
             "expert_profile_save": str(heat_path),
             "expert_profile_save_every": 10,
@@ -294,7 +296,22 @@ def main() -> int:
             code, ld = req(f"{base}/load", "POST", {})
             assert code == 200 and ld["status"] == "loaded"
 
-            print("ALL 10 LIVE MOCK C-API INTEGRATION SUITES PASSED ON PORT", args.port)
+            # 11. Verify console pass-through AND log file tee (never silently swallowed!)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            assert "strata serve: mock engine loaded" in log_text, f"engine stderr missing from log: {log_text!r}"
+            assert "[strata-blood] READY" in log_text, f"READY banner missing from log: {log_text!r}"
+
+            proc.terminate()
+            try:
+                _, stderr_bytes = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _, stderr_bytes = proc.communicate()
+            console_text = stderr_bytes.decode("utf-8", errors="replace")
+            assert "strata serve: mock engine loaded" in console_text, f"engine stderr missing from console: {console_text!r}"
+            assert "[strata-blood] READY" in console_text, f"READY banner missing from console: {console_text!r}"
+
+            print("ALL 10 LIVE MOCK C-API INTEGRATION SUITES + CONSOLE/LOG TEE PASSED ON PORT", args.port)
             return 0
         finally:
             proc.terminate()

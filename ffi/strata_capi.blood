@@ -495,6 +495,7 @@ pub extern service StrataDlSys {
     fn gen_cancel(runner_h: u64) = "strata_dl_gen_cancel"
     fn gen_wait_idle(runner_h: u64) = "strata_dl_gen_wait_idle"
     fn gen_is_busy(runner_h: u64) -> i32 = "strata_dl_gen_is_busy"
+    fn enable_console_log(log_path: std.ffi.CStr) -> i32 = "strata_dl_enable_console_log"
 }
 
 /// Dynamic `@indirect` bindings into `strata_capi.dll` (ABI v1).
@@ -1129,8 +1130,10 @@ priv fn open_engine_instance(
                 }
             }
         }
-        let log_cs = std.ffi.CStr.from_str(cfg.log_path) catch {
-            _ => std.ffi.CStr.from_str("") catch { _ => fail CapiLoadError { message: "bad log path" } }
+        // Pass empty log_path here: strata-blood already tees stderr to BOTH console and cfg.log_path
+        // via strata_dl_enable_console_log so engine loading output always streams live to the console.
+        let log_cs = std.ffi.CStr.from_str("") catch {
+            _ => fail CapiLoadError { message: "bad log path" }
         }
         let eng_cell = U64Cell { value: 0u64 }
         let rc = StrataDlSys.engine_open_ex(tab.fp_engine_open, av, ek, ev, 900_000i32, log_cs, mut eng_cell)
@@ -1227,7 +1230,9 @@ priv fn clone_run_config(c: StrataRunConfig) -> StrataRunConfig {
 priv fn init_live_engine_state(cfg: StrataRunConfig) -> std.sync.Mutex<LiveEngineState> needs {
     StrataDlSys,
     StrataCapiIndirect,
+    std.sys.Stdio,
 } fails { CapiLoadError } {
+    std.sys.Stdio.eprintln("[strata-blood] Loading C-API library: ${cfg.capi_dll}")
     let tab = load_capi_table(cfg.capi_dll, cfg.lib_dirs)?
     let tok_path: str = if !cfg.tokenizer_dir.is_empty() { cfg.tokenizer_dir.clone() } else { find_pack_arg(cfg.engine_args) }
     if tok_path.is_empty() {
@@ -1269,13 +1274,18 @@ priv fn init_live_engine_state(cfg: StrataRunConfig) -> std.sync.Mutex<LiveEngin
     } else {
         "chatml"
     }
+    std.sys.Stdio.eprintln("[strata-blood] Tokenizer ready: vocab=${tinfo.vocab_size} pre=$pre family=$fam")
 
     let eng_h: u64 = 0u64
     let einfo = empty_engine_info()
     if !cfg.lazy_load {
+        std.sys.Stdio.eprintln("[strata-blood] Loading Strata engine (weights, expert cache, drafter, CUDA graphs)...")
         let (eh, ei) = open_engine_instance(tab, cfg)?
         eng_h = eh
         einfo = ei
+        std.sys.Stdio.eprintln("[strata-blood] Strata engine READY: ctx=${einfo.max_context} kv=${cbuf_to_str(einfo.kv_format)} drafter=${cbuf_to_str(einfo.drafter_kind)} experts=${einfo.expert_slots}/${einfo.experts_total}")
+    } else {
+        std.sys.Stdio.eprintln("[strata-blood] Lazy-load enabled: engine will load on first request or POST /load")
     }
     let runner_h = StrataDlSys.gen_create(tab.fp_engine_generate, tab.fp_engine_cancel)
     if runner_h == 0u64 {
@@ -1340,6 +1350,7 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
     StrataDlSys,
     StrataCapiIndirect,
     strata_blood.engine.BgGrammarSys,
+    std.sys.Stdio,
 } fails { CapiLoadError } {
     let state: std.sync.Mutex<LiveEngineState> = init_live_engine_state(cfg)?
     defer close_live_engine_state(state)

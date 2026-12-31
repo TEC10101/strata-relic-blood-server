@@ -201,6 +201,8 @@ STRATA_CAPI_EXPORT int32_t strata_engine_open(const StrataOpenOpts* opts, Strata
     StrataEngine *e = (StrataEngine *)calloc(1, sizeof(StrataEngine));
     if (!e) return STRATA_ERR_OOM;
     e->vram_reserve_mib = 1024;
+    fprintf(stderr, "strata serve: mock engine loaded (ctx=524288, drafter=dflash2, kv=int8)\n");
+    fflush(stderr);
     *out_eng = e;
     return STRATA_OK;
 }

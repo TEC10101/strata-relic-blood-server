@@ -214,6 +214,14 @@ pub fn main() -> u8 {
             }
 
             try {
+                // Unbuffer console output and tee stderr to BOTH console and cfg.log_path (if configured)
+                let log_label = cfg.log_path.clone()
+                provide { std.mem.Arena } {
+                    if (try std.ffi.CStr.from_str(cfg.log_path)).ok() is .Some(lcs) {
+                        let _ = strata_blood.ffi.StrataDlSys.enable_console_log(lcs)
+                    }
+                }
+                std.sys.Stdio.eprintln("[strata-blood] Starting ${cfg.model_name} on http://$bind_label:${cfg.port}/")
                 let rt_cfg = strata_blood.ffi.StrataRunConfig {
                     config_path: cfg.config_path.clone(),
                     capi_dll: cfg.capi_dll.clone(),
@@ -250,7 +258,17 @@ pub fn main() -> u8 {
                     let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
                     defer http.ServerHandle.release(move handle)
                     rt.attach_wake(handle.share())
-                    std.sys.Stdio.eprintln("strata-blood listening on http://$bind_label:${srv.port()} model=${info.model_id} drafter=${info.drafter_kind} ctx=${info.context_length} loaded=${info.loaded} vram=${info.vram_used_mib}/${info.vram_total_mib} MiB rss=${info.ram_used_mib} MiB")
+                    let live_port = srv.port()
+                    std.sys.Stdio.eprintln("[strata-blood] READY - listening on http://$bind_label:$live_port/")
+                    std.sys.Stdio.eprintln("  Model:         ${info.model_id} (ctx=${info.context_length}, drafter=${info.drafter_kind}, kv=${info.kv_format}, loaded=${info.loaded})")
+                    std.sys.Stdio.eprintln("  VRAM / RSS:    ${info.vram_used_mib}/${info.vram_total_mib} MiB VRAM | ${info.ram_used_mib} MiB host RSS")
+                    std.sys.Stdio.eprintln("  WebUI:         http://$bind_label:$live_port/")
+                    std.sys.Stdio.eprintln("  API Monitor:   http://$bind_label:$live_port/api-monitor")
+                    std.sys.Stdio.eprintln("  OpenAI API:    http://$bind_label:$live_port/v1")
+                    std.sys.Stdio.eprintln("  Anthropic API: http://$bind_label:$live_port/v1/messages")
+                    if !log_label.is_empty() {
+                        std.sys.Stdio.eprintln("  Log file:      $log_label")
+                    }
                     srv.run_on_signals(sigs)?
                 }
                 0u8

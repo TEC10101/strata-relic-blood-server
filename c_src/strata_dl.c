@@ -12,6 +12,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <fcntl.h>
+#include <io.h>
 #include <sys/stat.h>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <intrin.h>
@@ -19,6 +21,7 @@
 #endif
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1123,6 +1126,116 @@ void strata_dl_gen_wait_idle(uint64_t runner_h) {
     }
     r->done_ready = 0;
     runner_unlock(r);
+}
+
+typedef struct StrataTeeCtx {
+    int read_fd;
+    int console_fd;
+    int log_fd;
+} StrataTeeCtx;
+
+static volatile int g_stderr_tee_installed = 0;
+
+#ifdef _WIN32
+static DWORD WINAPI strata_stderr_tee_thread(LPVOID arg) {
+    StrataTeeCtx *ctx = (StrataTeeCtx *)arg;
+    char buf[4096];
+    for (;;) {
+        int n = _read(ctx->read_fd, buf, (unsigned int)sizeof(buf));
+        if (n <= 0) break;
+        (void)_write(ctx->console_fd, buf, (unsigned int)n);
+        (void)_write(ctx->log_fd, buf, (unsigned int)n);
+    }
+    _close(ctx->read_fd);
+    _close(ctx->console_fd);
+    _close(ctx->log_fd);
+    free(ctx);
+    return 0;
+}
+#else
+static void *strata_stderr_tee_thread(void *arg) {
+    StrataTeeCtx *ctx = (StrataTeeCtx *)arg;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(ctx->read_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        (void)write(ctx->console_fd, buf, (size_t)n);
+        (void)write(ctx->log_fd, buf, (size_t)n);
+    }
+    close(ctx->read_fd);
+    close(ctx->console_fd);
+    close(ctx->log_fd);
+    free(ctx);
+    return NULL;
+}
+#endif
+
+/* Make stdout/stderr unbuffered and optionally tee stderr to BOTH the live console and log_path. */
+int32_t strata_dl_enable_console_log(const char *log_path) {
+    setvbuf(stderr, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!log_path || !log_path[0]) return 0;
+    if (g_stderr_tee_installed) return 0;
+#ifdef _WIN32
+    int log_fd = _open(log_path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (log_fd < 0) return -1;
+    int orig_fd = _dup(2);
+    int pfds[2] = {-1, -1};
+    if (orig_fd < 0 || _pipe(pfds, 65536, _O_BINARY) != 0) {
+        if (orig_fd >= 0) _close(orig_fd);
+        _close(log_fd);
+        return -1;
+    }
+    if (_dup2(pfds[1], 2) != 0) {
+        _close(pfds[0]);
+        _close(pfds[1]);
+        _close(orig_fd);
+        _close(log_fd);
+        return -1;
+    }
+    _close(pfds[1]);
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+    setvbuf(stderr, NULL, _IONBF, 0);
+    StrataTeeCtx *ctx = (StrataTeeCtx *)malloc(sizeof(StrataTeeCtx));
+    if (!ctx) return -1;
+    ctx->read_fd = pfds[0];
+    ctx->console_fd = orig_fd;
+    ctx->log_fd = log_fd;
+    HANDLE th = CreateThread(NULL, 0, strata_stderr_tee_thread, ctx, 0, NULL);
+    if (th) CloseHandle(th);
+    g_stderr_tee_installed = 1;
+    return 0;
+#else
+    int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (log_fd < 0) return -1;
+    int orig_fd = dup(2);
+    int pfds[2] = {-1, -1};
+    if (orig_fd < 0 || pipe(pfds) != 0) {
+        if (orig_fd >= 0) close(orig_fd);
+        close(log_fd);
+        return -1;
+    }
+    if (dup2(pfds[1], 2) < 0) {
+        close(pfds[0]);
+        close(pfds[1]);
+        close(orig_fd);
+        close(log_fd);
+        return -1;
+    }
+    close(pfds[1]);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    StrataTeeCtx *ctx = (StrataTeeCtx *)malloc(sizeof(StrataTeeCtx));
+    if (!ctx) return -1;
+    ctx->read_fd = pfds[0];
+    ctx->console_fd = orig_fd;
+    ctx->log_fd = log_fd;
+    pthread_t th;
+    if (pthread_create(&th, NULL, strata_stderr_tee_thread, ctx) == 0) {
+        pthread_detach(th);
+    }
+    g_stderr_tee_installed = 1;
+    return 0;
+#endif
 }
 
 int32_t strata_dl_gen_is_busy(uint64_t runner_h) {
