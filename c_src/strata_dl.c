@@ -696,12 +696,9 @@ typedef struct StrataGenRunner {
 #endif
 
     int shutdown;
-    int waiter_stop;
     int active;        /* 1 while worker is executing a generation job */
     int done_ready;    /* 1 once generation returned and result is ready */
     volatile int32_t cancel_flag;
-    uint64_t event_seq;
-    uint64_t woken_seq;
 
     /* Owned copies of request inputs (reused across requests -> zero steady-state allocs) */
     StrataGenRequestC req;
@@ -823,7 +820,6 @@ static int32_t runner_token_cb(
         }
         r->ring_tail = (r->ring_tail + 1u) % STRATA_RING_CAP;
         r->ring_count += 1u;
-        r->event_seq += 1u;
         runner_wake_host(r);
         runner_unlock(r);
         off += take;
@@ -871,7 +867,6 @@ static int32_t runner_mask_cb(
     r->mask_reply_n_cut = 0;
     r->mask_reply_status = 0;
     r->mask_req_pending = 1;
-    r->event_seq += 1u;
     runner_wake_host(r);
 
     while (!r->mask_reply_ready && !r->cancel_flag && !r->shutdown) {
@@ -927,7 +922,6 @@ static void *runner_worker_main(void *arg)
         r->result = res;
         r->done_ready = 1;
         r->active = 0;
-        r->event_seq += 1u;
         runner_wake_host(r);
         runner_unlock(r);
     }
@@ -969,7 +963,6 @@ void strata_dl_gen_destroy(uint64_t runner_h) {
     runner_lock(r);
     r->cancel_flag = 1;
     r->shutdown = 1;
-    r->waiter_stop = 1;
     if (r->active && r->fn_cancel && r->eng) {
         r->fn_cancel(r->eng);
     }
@@ -1210,39 +1203,6 @@ void strata_dl_gen_wait_idle(uint64_t runner_h) {
         runner_wait_host_ms(r, 5u);
     }
     r->done_ready = 0;
-    runner_unlock(r);
-}
-
-/* Blocks off the HTTP event loop until a new token window, grammar mask request, or completion arrives.
- * Returns: 1 = event ready (wake HTTP server), 0 = timeout, -1 = runner shutting down / waiter stopped. */
-int32_t strata_dl_gen_wait_event(uint64_t runner_h, uint32_t timeout_ms) {
-    StrataGenRunner *r = (StrataGenRunner *)(uintptr_t)runner_h;
-    if (!r) return -1;
-    runner_lock(r);
-    if (!r->shutdown && !r->waiter_stop && r->event_seq == r->woken_seq) {
-        runner_wait_host_ms(r, timeout_ms > 0u ? timeout_ms : 250u);
-    }
-    if (r->shutdown || r->waiter_stop) {
-        runner_unlock(r);
-        return -1;
-    }
-    int32_t ready = 0;
-    if (r->event_seq != r->woken_seq) {
-        r->woken_seq = r->event_seq;
-        ready = 1;
-    } else if (r->ring_count > 0 || r->mask_req_pending || r->done_ready) {
-        ready = 1;
-    }
-    runner_unlock(r);
-    return ready;
-}
-
-void strata_dl_gen_stop_waiter(uint64_t runner_h) {
-    StrataGenRunner *r = (StrataGenRunner *)(uintptr_t)runner_h;
-    if (!r) return;
-    runner_lock(r);
-    r->waiter_stop = 1;
-    runner_wake_host(r);
     runner_unlock(r);
 }
 

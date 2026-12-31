@@ -178,7 +178,6 @@ pub service Engine {
     fn encode_text(text: str, parse_special: bool) -> Vec<i32> fails { EngineError }
     fn encode_segments(segs: [PromptSegment]) -> Vec<i32> fails { EngineError }
     fn decode_tokens(ids: [i32]) -> str fails { EngineError }
-    fn wake_runner() -> u64
 }
 
 /// In-process C-ABI bridge into linked first-party `pkg/grammar` (`@export("bg_*")` symbols).
@@ -647,6 +646,4 @@ pub layer Engine.Sim(model_id: str): Engine {
     fn decode_tokens(ids: [i32]) -> str fails { EngineError } {
         sim_decode_bytes(ids)
     }
-
-    fn wake_runner() -> u64 { 0u64 }
 }

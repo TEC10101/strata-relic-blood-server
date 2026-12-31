@@ -31,7 +31,11 @@
     "STRATA_SHADOW_BG_D2H": "32",
     "STRATA_SERVE_TIMER": "1",
     "STRATA_RANKED_RAM": "0",
-    "STRATA_PREFILL_LAYER_MAJOR": "0"
+    "STRATA_PREFILL_LAYER_MAJOR": "0",
+    "STRATA_PARK_SEGPOOL_MIB": "512",
+    "STRATA_PARK_HOST_MEMCPY": "1",
+    "STRATA_CKPT_GATHER": "1",
+    "STRATA_CKPT_ASYNC": "1"
   },
   "args": [
     "--pack", "..\\strata-relic\\models\\qwen4-q4ks\\pack",

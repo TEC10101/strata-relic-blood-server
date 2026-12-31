@@ -209,7 +209,6 @@ priv struct ServerState {
     cfg: strata_blood.ffi.StrataRunConfig
     shared: SharedSettings
     meta: CachedModelMeta
-    event_driven: bool
     next_flight_id: u64
     flights: std.SecureMap<u64, std.Box<ActiveFlight>>
     req_to_flight: std.SecureMap<u64, u64>
@@ -243,7 +242,6 @@ pub fn ServerRuntime.new(move cfg: strata_blood.ffi.StrataRunConfig) -> ServerRu
         cfg,
         shared: SharedSettings {},
         meta: CachedModelMeta {},
-        event_driven: false,
         next_flight_id: 1u64,
         flights,
         req_to_flight: req_map,
@@ -283,12 +281,6 @@ pub fn ServerRuntime.prime_model_meta(rt: ServerRuntime, info: strata_blood.engi
     let cm = cached_meta_from_info(info)
     std.sync.Shared.with_mutex(rt.inner) { mut st =>
         st.meta = move cm
-    }
-}
-
-pub fn ServerRuntime.set_event_driven(rt: ServerRuntime, enabled: bool) {
-    std.sync.Shared.with_mutex(rt.inner) { mut st =>
-        st.event_driven = enabled
     }
 }
 
@@ -1969,33 +1961,23 @@ priv fn handle_exchange_pull(
     // If still waiting in queue, check if front of queue can start; emit SSE keep-alive if streaming
     if engine_handle == 0u64 {
         let now_ns = std.perf.now_ns()
-        let wrote_beat = false
         if is_stream && (now_ns - last_beat_ns) >= WAIT_BEAT_NS {
             out.push_bytes(b": keep-alive\n\n")
             last_beat_ns = now_ns
-            wrote_beat = true
         }
         fl_box.set(ActiveFlight {
             request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
             prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
             mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
         })
-        let ev_mode = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-            st.flights.insert(fid, move fl_box)
-            st.event_driven
-        }
+        std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.insert(fid, move fl_box) }
         wake_next_waiting(rt)
-        if ev_mode {
-            return if wrote_beat { .More } else { .Wait }
-        }
         return yield_pull(rt)
     }
 
     // Emit initial SSE framing header on first active pull (for streaming endpoints)
-    let wrote_hdr = false
     if is_stream && !sent_header {
         sent_header = true
-        wrote_hdr = true
         let id_b: [u8] = emit.req_id_str
         let mod_b: [u8] = emit.model
         match emit.kind {
@@ -2010,24 +1992,16 @@ priv fn handle_exchange_pull(
     match step {
         .Pending => {
             let now_ns = std.perf.now_ns()
-            let wrote_beat = false
             if is_stream && (now_ns - last_beat_ns) >= WAIT_BEAT_NS {
                 out.push_bytes(b": keep-alive\n\n")
                 last_beat_ns = now_ns
-                wrote_beat = true
             }
             fl_box.set(ActiveFlight {
                 request_id, engine_handle, is_stream, sent_header, started_ns, first_token_ns, got_first_token,
                 prompt_tokens_est, emit, tools, parser, stop_matcher, want_logprobs, lp_buf, mon_output,
                 mon_reasoning, mon_tools, pending_sse, pending_sse_pos, pending_done, last_beat_ns,
             })
-            let ev_mode = std.sync.Shared.with_mutex(rt.inner) { mut st =>
-                st.flights.insert(fid, move fl_box)
-                st.event_driven
-            }
-            if ev_mode {
-                return if wrote_hdr || wrote_beat { .More } else { .Wait }
-            }
+            std.sync.Shared.with_mutex(rt.inner) { mut st => st.flights.insert(fid, move fl_box) }
             return yield_pull(rt)
         }
         .Token { text, token_count, logprobs_json, .. } => {
@@ -2525,20 +2499,8 @@ pub layer StrataTicker(move rt: ServerRuntime): http.Ticker needs {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let hw = HwTelemetry.sample()
         let now_ns = std.perf.now_ns()
-        let wake_h: Option<http.ServerHandle> = std.sync.Shared.with_mutex(runtime.inner) { mut st =>
+        std.sync.Shared.with_mutex(runtime.inner) { mut st =>
             record_tick_sample(mut st.ui, move hw, now_ns)
-            if st.event_driven && st.flights.len() > 0u64 {
-                if st.wake is .Some(h) { .Some(h.share()) } else { .None }
-            } else {
-                .None
-            }
-        }
-        match move wake_h {
-            .Some(h) => {
-                h.wake()
-                http.ServerHandle.release(move h)
-            }
-            .None => ()
         }
         .Continue
     }

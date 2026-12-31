@@ -495,8 +495,6 @@ pub shareable extern service StrataDlSys {
     fn gen_cancel(runner_h: u64) = "strata_dl_gen_cancel"
     fn gen_wait_idle(runner_h: u64) = "strata_dl_gen_wait_idle"
     fn gen_is_busy(runner_h: u64) -> i32 = "strata_dl_gen_is_busy"
-    fn gen_wait_event(runner_h: u64, timeout_ms: u32) -> i32 = "strata_dl_gen_wait_event"
-    fn gen_stop_waiter(runner_h: u64) = "strata_dl_gen_stop_waiter"
     fn enable_console_log(log_path: std.ffi.CStr) -> i32 = "strata_dl_enable_console_log"
 }
 
@@ -889,7 +887,6 @@ priv struct LiveEngineState {
     piece_scratch: Vec<u8>
     tok_scratch: Vec<i32>
     prompt_buf: Vec<i32>
-    event_driven: bool
 }
 
 priv fn capi_last_err(tab: StrataCapiTable) -> str needs { StrataDlSys, StrataCapiIndirect } {
@@ -1355,7 +1352,6 @@ priv fn init_live_engine_state(cfg: StrataRunConfig) -> std.sync.Mutex<LiveEngin
         piece_scratch: Vec.filled<u8>(512u64, 0u8),
         tok_scratch: Vec.filled<i32>(4096u64, 0i32),
         prompt_buf: Vec.with_capacity<i32>(4096u64),
-        event_driven: false,
     })
 }
 
@@ -1584,13 +1580,6 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
         state.with { s => tok_decode_raw(s.tab, s.tok_h, ids)? }
     }
 
-    fn wake_runner() -> u64 {
-        state.with { mut s =>
-            s.event_driven = true
-            s.runner_h
-        }
-    }
-
     fn start(req: strata_blood.engine.GenRequest) -> u64 fails { strata_blood.engine.EngineError } {
         state.with { mut s =>
             if s.flight is .Some(_) || StrataDlSys.gen_is_busy(s.runner_h) != 0i32 {
@@ -1725,7 +1714,7 @@ pub layer LiveEngine(cfg: StrataRunConfig): strata_blood.engine.Engine needs {
                 return .Failed { message: "flight handle mismatch" }
             }
 
-            let poll_wait_ms: u32 = if s.event_driven { 0u32 } else { 2u32 }
+            let poll_wait_ms: u32 = 1u32
             loop {
                 let n_toks = I32Cell { value: 0i32 }
                 let has_lps = I32Cell { value: 0i32 }
